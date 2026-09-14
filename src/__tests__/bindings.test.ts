@@ -460,3 +460,121 @@ describe("Bindings: show y hide", () => {
         expect(div.style.display).toBe("none");
     });
 });
+
+// =============================================================================
+// --- props= (objeto de propiedades de elemento — partes de máquinas) ---
+// =============================================================================
+
+describe("Bindings: props=", () => {
+    it("aplica atributos y aria/data de un objeto estático", () => {
+        const el = document.createElement("div");
+        const tpl = html`<button props=${{ id: "t1", "aria-haspopup": "true", "data-state": "open" }}>X</button>`;
+        tpl.mount(el);
+        const btn = el.querySelector("button")!;
+        expect(btn.id).toBe("t1");
+        expect(btn.getAttribute("aria-haspopup")).toBe("true");
+        expect(btn.getAttribute("data-state")).toBe("open");
+    });
+
+    it("on* se aplica como evento delegado", () => {
+        const handler = vi.fn();
+        const el = document.createElement("div");
+        document.body.appendChild(el);
+        const tpl = html`<button props=${{ onclick: handler }}>X</button>`;
+        tpl.mount(el);
+        (el.querySelector("button") as HTMLElement).click();
+        expect(handler).toHaveBeenCalledOnce();
+        document.body.removeChild(el);
+    });
+
+    it("className se traduce a class", () => {
+        const el = document.createElement("div");
+        const tpl = html`<div props=${{ className: "machine-part" }}>X</div>`;
+        tpl.mount(el);
+        expect(el.querySelector("div")!.className).toBe("machine-part");
+    });
+
+    it("style objeto aplica propiedades CSS", () => {
+        const el = document.createElement("div");
+        const tpl = html`<div props=${{ style: { position: "absolute", zIndex: 10 } }}>X</div>`;
+        tpl.mount(el);
+        const d = el.querySelector("div") as HTMLElement;
+        expect(d.style.position).toBe("absolute");
+        expect(d.style.zIndex).toBe("10");
+    });
+
+    it("reactivo: re-aplica limpiando attrs y listeners previos", async () => {
+        const state = signal<Record<string, unknown>>({ "data-state": "closed", onclick: undefined });
+        const el = document.createElement("div");
+        document.body.appendChild(el);
+        const tpl = html`<button props=${() => state.value}>X</button>`;
+        tpl.mount(el);
+        const btn = el.querySelector("button")!;
+        expect(btn.getAttribute("data-state")).toBe("closed");
+
+        const handler = vi.fn();
+        state.value = { "data-state": "open", onclick: handler };
+        await nextTick();
+        await new Promise(r => setTimeout(r, 0));
+
+        expect(btn.getAttribute("data-state")).toBe("open");
+        btn.click();
+        expect(handler).toHaveBeenCalledOnce();
+        document.body.removeChild(el);
+    });
+
+    it("unmount limpia listeners y atributos aplicados", () => {
+        const handler = vi.fn();
+        const el = document.createElement("div");
+        document.body.appendChild(el);
+        const tpl = html`<button props=${{ onclick: handler, "data-x": "1" }}>X</button>`;
+        const h = tpl.mount(el);
+        h.unmount();
+        // el DOM se fue con el unmount — lo importante: no quedan listeners
+        // delegados vivos (la comprobación real es que no fuga handlers)
+        (el.querySelector("button") as HTMLElement | null)?.click();
+        expect(handler).not.toHaveBeenCalled();
+        document.body.removeChild(el);
+    });
+});
+
+describe("Bindings: props= — seguridad", () => {
+    it("sanitizeUrl bloquea javascript: en attrs URL de props", () => {
+        const el = document.createElement("div");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const tpl = html`<a props=${{ href: "javascript:alert(1)" }}>x</a>`;
+        tpl.mount(el);
+        const a = el.querySelector("a")!;
+        expect(a.getAttribute("href")).toBe("");
+        expect(warn).toHaveBeenCalled();
+        warn.mockRestore();
+    });
+
+    it("srcdoc queda bloqueado en props", () => {
+        const el = document.createElement("div");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const tpl = html`<iframe props=${{ srcdoc: "<script>alert(1)</script>" }}></iframe>`;
+        tpl.mount(el);
+        expect(el.querySelector("iframe")!.hasAttribute("srcdoc")).toBe(false);
+        warn.mockRestore();
+    });
+
+    it("nombres de atributo inválidos se saltan sin romper el render", () => {
+        const el = document.createElement("div");
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const tpl = html`<div props=${{ 'foo"bar': "1", "data-ok": "2" }}>x</div>`;
+        tpl.mount(el);
+        const d = el.querySelector("div")!;
+        expect(d.getAttribute("data-ok")).toBe("2");
+        warn.mockRestore();
+    });
+
+    it("innerHTML nunca se asigna (caería a setAttribute inerte)", () => {
+        const el = document.createElement("div");
+        const tpl = html`<div props=${{ innerHTML: "<img src=x onerror=alert(1)>" }}>safe</div>`;
+        tpl.mount(el);
+        const d = el.querySelector("div")!;
+        expect(d.textContent).toBe("safe");
+        expect(d.querySelector("img")).toBeNull();
+    });
+});

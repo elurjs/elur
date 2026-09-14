@@ -4,152 +4,185 @@
 
 All notable changes to this project will be documented in this file.
 
+## v4.0.2
+
+New reserved `props=` attribute in templates: applies the objects
+returned by state-machine prop getters (zag.js via
+`@elurjs/ui-brain`) directly onto the element — ARIA attributes,
+ids, classes, styles and handlers with no manual wiring on your side.
+
+```ts
+html`<button props=${() => dialog.api.value.getTriggerProps()}>Open</button>`
+```
+
+- **`props=${object}`** applies the object's entries onto the element;
+  **`props=${() => object}`** re-evaluates reactively, cleaning up
+  previous attributes/listeners.
+- **`on*` functions → direct `addEventListener`** (native DOM semantics:
+  `event.currentTarget` is the element — machine handlers read it;
+  document-level delegation broke it). `on*` strings remain an inert
+  attribute.
+- **`className`→`class`**, `value`/`checked`/`selected` as DOM
+  properties, `style` object → `setProperty` (camelCase→kebab),
+  everything else → `setAttribute`.
+- **SSR**: serializes non-function entries as real attributes (parity
+  with the client; handlers are omitted).
+- **Security**: `sanitizeUrl` on URL attributes (`href`, `src`,
+  `action`, `formaction`, `xlink:href`, `poster`, `data`), `srcdoc`
+  blocked, invalid attribute names skipped, `innerHTML`/`outerHTML`
+  fall back to an inert attribute, `aria-*`/`data-*` booleans serialize
+  as `"true"`/`"false"`.
+
+Backward compatible: a literal `props="x"` stays inert. Known caveat:
+a custom element with a genuine `props` attribute collides.
+
 ## v4.0.1
 
-Exporta la API de componentes funcionales que el kernel ya implementaba
-internamente — estaba cableada en mount/hydrate/SSR/listas pero sin salida
-pública.
+Exports the functional component API the kernel already implemented
+internally — it was wired into mount/hydrate/SSR/lists but had no
+public surface.
 
-- **Nuevo en la API pública**: `defineComponent(setup)` — componentes
-  funcionales de primera clase con props vivas (signal-backed, se
-  actualizan sin re-correr setup), `ctx.onMount`/`onUnmount`/`onError`/
-  `onServerRender`, `ctx.slot()` lazy con owner léxico, reconciliación
-  por definición+key (`updateProps` in-place). `slot()` y
-  `mountComponent()` también exportados, junto a `isElurSlot` /
-  `isComponentInvocation` y los tipos (`ComponentDefinition`,
-  `ComponentInvocation`, `ComponentInstance`, `SetupCtx`, `Slot`,
-  `Renderable`, `ComponentState`, `ErrorPhase`, `ComponentErrorInfo`,
+- **New public API**: `defineComponent(setup)` — first-class functional
+  components with live props (signal-backed, updated without re-running
+  setup), `ctx.onMount`/`onUnmount`/`onError`/`onServerRender`,
+  `ctx.slot()` lazy with lexical owner, definition+key reconciliation
+  (in-place `updateProps`). `slot()` and `mountComponent()` are also
+  exported, along with `isElurSlot` / `isComponentInvocation` and the
+  types (`ComponentDefinition`, `ComponentInvocation`,
+  `ComponentInstance`, `SetupCtx`, `Slot`, `Renderable`,
+  `ComponentState`, `ErrorPhase`, `ComponentErrorInfo`,
   `ErrorResolution`).
-- **Ownership en la entrada raíz**: `createRoot`, `getOwner`,
-  `runWithOwner`, `onCleanup` ahora también salen de `@elurjs/core`
-  (antes sólo por el subpath `/signals`).
-- Limpieza interna: eliminados los banners de fork `next/`/`next-2` —
-  la implementación es la canónica desde 4.0.0; renombrados los tests
-  `next2-*`; removido `reactivity-notify-buffer.test.ts` (interno del
-  motor clásico, ya sin implementación real).
+- **Ownership at the root entry**: `createRoot`, `getOwner`,
+  `runWithOwner`, `onCleanup` now also ship from `@elurjs/core`
+  (previously only via the `/signals` subpath).
+- Internal cleanup: `next/`/`next-2` fork banners removed — the
+  implementation has been canonical since 4.0.0; `next2-*` tests
+  renamed; `reactivity-notify-buffer.test.ts` removed (internal to the
+  classic engine, no longer backed by a real implementation).
 
 ## v4.0.0
 
-Promoción a estable del canal beta `3.7.0-beta.x`. **Breaking change:**
-el motor reactivo por defecto es `next-2` (push-pull versionado,
-computeds lazy, owners con cleanup O(1), scheduler de 3 niveles) — las
-rutas canónicas re-exportan esa implementación; el engine clásico queda
-en el historial de git.
+Promotion to stable of the `3.7.0-beta.x` channel. **Breaking change:**
+the default reactive engine is `next-2` (versioned push-pull, lazy
+computeds, owners with O(1) cleanup, 3-level scheduler) — the canonical
+routes re-export that implementation; the classic engine remains in
+git history.
 
-Novedades netas vs 3.6.2 (detalle en las secciones beta de abajo):
+Net changes vs 3.6.2 (details in the beta sections below):
 
-- Motor next-2 por defecto: glitch-free verificado (el diamante clásico
-  produce estados rasgados en 3.6.2, no en 4.x), `createRoot`/`getOwner`/
+- next-2 engine by default: glitch-free verified (the classic diamond
+  produced torn states in 3.6.2, not in 4.x), `createRoot`/`getOwner`/
   `runWithOwner`/`onCleanup`/`constSignal`/`repeatLive`/`liveList`.
-- Link pooling (F3), scheduler con yield bajo input pendiente (F5),
-  `repeat` con preservación por shallow-equal (F8), owner cleanup O(1),
-  `moveBefore` con feature-detect, single-root keyed entries.
-- Runtime compilado T1/T2 (`_bindSignal`/`_bindDerived`), hidratación
-  compilada por posición (C.13), post-mount lifecycle queue, matriz G.
-- Soporte del ecosistema: `@elurjs/kit@2.6.0`, plugin `2.2.0`,
+- Link pooling (F3), scheduler with yield under pending input (F5),
+  `repeat` with shallow-equal preservation (F8), O(1) owner cleanup,
+  `moveBefore` with feature-detect, single-root keyed entries.
+- Compiled runtime T1/T2 (`_bindSignal`/`_bindDerived`), position-based
+  compiled hydration (C.13), post-mount lifecycle queue, matrix G.
+- Ecosystem support: `@elurjs/kit@2.6.0`, plugin `2.2.0`,
   compiler `1.1.0`.
 
 ## v3.7.0-beta.1
 
 ### Fixed
 
-- **Estado reactivo compartido no existía en next-2** — el engine clásico
-  creaba eager `globalThis[Symbol.for("@elurjs/core/reactivity-state")]`
-  al cargar el módulo; el shim a next-2 lo perdió, así que escrituras
-  externas sobre ese objeto (elur-kit `setSSR`/`isSSR`, debug hooks de
-  `lifecycle.ts` antes del primer componente) eran no-ops. next-2 ahora
-  crea/mergea el objeto al importarse con el mismo contrato (`ssr: false`
-  por defecto); sus internals de engine siguen module-local.
+- **Shared reactive state did not exist in next-2** — the classic
+  engine eagerly created `globalThis[Symbol.for("@elurjs/core/reactivity-state")]`
+  on module load; the next-2 shim lost it, so external writes to that
+  object (elur-kit `setSSR`/`isSSR`, `lifecycle.ts` debug hooks before
+  the first component) were no-ops. next-2 now creates/merges the
+  object on import with the same contract (`ssr: false` by default);
+  its engine internals remain module-local.
 
 ## v3.7.0-beta.0
 
-Prerelease del canal beta de Elur Next (ver
-`docs/planes/estrategia-beta-elur-next.md`). **El motor reactivo por
-defecto ES `next-2`** (push-pull versionado, computeds lazy, owners,
-glitch-free): las rutas canónicas (`./reactivity`, `./component`,
+Prerelease of the Elur Next beta channel (see
+`docs/planes/estrategia-beta-elur-next.md`). **The default reactive
+engine IS `next-2`** (versioned push-pull, lazy computeds, owners,
+glitch-free): the canonical routes (`./reactivity`, `./component`,
 `./hydrate`, `template/{keyed-diff,node-binding,mount-helpers,dom-write}`)
-re-exportan las implementaciones de `elur/next-2/`. La implementación
-clásica (≤3.6.x) queda en el historial de git.
+re-export the `elur/next-2/` implementations. The classic
+implementation (≤3.6.x) remains in git history.
 
 ### Added
 
-- **Compiler descriptor metadata (C.12)** — `TemplateDescriptor` ahora
-  expone `ssr` (renderer especializado emitido por el plugin),
-  `blocks` (bloques reconocibles: `each`, `portal`) y `dev.id`
-  (identidad estable de template para tooling/errores). Los tres son
-  aditivos: descriptores viejos degradan limpio.
-- **`descriptor.hydrate` (C.13)** — hidratación compilada por posición;
-  el runtime del plugin localiza markers y delega en
-  `_hydrateNodeRange` con la misma semántica que el scan global.
-- **Bindings T1/T2** — `_bindSignal` (suscripción directa signal→DOM sin
-  effect), `_bindDerived`/`isDerivedBinding` (packs derivados con
-  tracking dinámico) en mount, hydrate y SSR.
-- **`elur-ki:` keyed adoption** — hidratación adopta entries keyed del
-  SSR por marker en vez de remontarlas.
+- **Compiler descriptor metadata (C.12)** — `TemplateDescriptor` now
+  exposes `ssr` (specialized renderer emitted by the plugin), `blocks`
+  (recognizable blocks: `each`, `portal`) and `dev.id` (stable template
+  identity for tooling/errors). All three are additive: old descriptors
+  degrade cleanly.
+- **`descriptor.hydrate` (C.13)** — position-based compiled hydration;
+  the plugin runtime locates markers and delegates to
+  `_hydrateNodeRange` with the same semantics as the global scan.
+- **T1/T2 bindings** — `_bindSignal` (direct signal→DOM subscription
+  with no effect), `_bindDerived`/`isDerivedBinding` (derived packs
+  with dynamic tracking) in mount, hydrate and SSR.
+- **`elur-ki:` keyed adoption** — hydration adopts keyed SSR entries by
+  marker instead of remounting them.
 - **Post-mount lifecycle queue** — `_postMountScope`, `_deferOnMount`,
-  `_postMountScopeSub` (internal): los `onMount` de componentes
-  montados dentro de un render se difieren hasta que el DOM hace
-  commit. Aplica a transitions, error boundaries, portals, router y
-  keyed lists — hijos antes que padre, siempre post-commit.
-- **Experimental `next-2` engine** — ahora motor por defecto:
-  push-pull reactivity, linked nodes, lazy computeds, owners,
-  `defineComponent`, `repeatLive`, `liveList` con deltas (C.16.1/C.16.3).
-  Subpath `./signals` expone además `createRoot`, `getOwner`,
-  `runWithOwner`, `onCleanup`, `constSignal`, `Owner`, `Disposable`,
+  `_postMountScopeSub` (internal): `onMount` hooks of components
+  mounted inside a render are deferred until the DOM commits. Applies
+  to transitions, error boundaries, portals, router and keyed lists —
+  children before parent, always post-commit.
+- **Experimental `next-2` engine** — now the default engine: push-pull
+  reactivity, linked nodes, lazy computeds, owners, `defineComponent`,
+  `repeatLive`, `liveList` with deltas (C.16.1/C.16.3). The `./signals`
+  subpath also exposes `createRoot`, `getOwner`, `runWithOwner`,
+  `onCleanup`, `constSignal`, `Owner`, `Disposable`,
   `ReactiveCycleError`.
-- **Link pooling (F3)** — freelist de `Link` del grafo: los edges se
-  reciclan tras salir de ambas listas intrusivas (sources del consumer +
-  consumers del producer); menos churn de alloc en create/clear masivos.
-- **Scheduler de 3 niveles (F5)** — `next-2/scheduler.ts`:
-  `inputPending()` (`navigator.scheduling.isInputPending`, lazy),
-  `yieldControl()` (`scheduler.yield` → MessageChannel → `setTimeout(0)`)
-  y `scheduleTask(task, priority)` (`scheduler.postTask` con prioridades
-  reales → microtask/macrotask de fallback). `flushEffects` cede el hilo
-  cuando quedan >256 user-effects y hay input pendiente — los render
-  writes nunca ceden (feedback visual en el mismo turno, INP). Sin
-  `navigator.scheduling` el flush es 100% síncrono.
-- **`repeat` preserva items no cambiados (F8)** — misma key + item
-  `Object.is`/shallow-equal → entry conservada sin re-trabajo (coste 0
-  por item estable); misma key + item distinto → remount in-place.
-  Aplica al keyed-diff estable, next-2 no-live y `liveList` (salta el
-  write de `itemSig` en igual).
-- **Owner cleanup O(1)** — los hijos de un owner forman lista enlazada
-  intrusiva (`childrenHead`/`nextOwned`/`prevOwned`/`childCount`):
-  disponer un binding es O(1) en vez de `indexOf`+`splice` O(n) — el
-  clear de N filas deja de ser cuadrático.
-- **`moveBefore` con feature-detect** — reorders preservan estado del
-  nodo (iframe/focus/animaciones) en Chrome 133+/Firefox 144+; fallback
-  a `insertBefore` idéntico en el resto.
-- **Single-root keyed entries sin markers** — una fila de un nodo usa el
-  propio nodo como `start`/`end` (−2 text nodes por fila).
+- **Link pooling (F3)** — graph `Link` freelist: edges are recycled
+  after leaving both intrusive lists (consumer sources + producer
+  consumers); less alloc churn on mass create/clear.
+- **3-level scheduler (F5)** — `next-2/scheduler.ts`: `inputPending()`
+  (`navigator.scheduling.isInputPending`, lazy), `yieldControl()`
+  (`scheduler.yield` → MessageChannel → `setTimeout(0)`) and
+  `scheduleTask(task, priority)` (`scheduler.postTask` with real
+  priorities → microtask/macrotask fallback). `flushEffects` yields the
+  thread when >256 user-effects remain and input is pending — render
+  writes never yield (visual feedback in the same turn, INP). Without
+  `navigator.scheduling` the flush is 100% synchronous.
+- **`repeat` preserves unchanged items (F8)** — same key +
+  `Object.is`/shallow-equal item → entry kept with no re-work (zero
+  cost per stable item); same key + different item → in-place remount.
+  Applies to the stable keyed-diff, next-2 non-live and `liveList`
+  (skips the `itemSig` write on equal).
+- **O(1) owner cleanup** — an owner's children form an intrusive
+  linked list (`childrenHead`/`nextOwned`/`prevOwned`/`childCount`):
+  disposing a binding is O(1) instead of `indexOf`+`splice` O(n) —
+  clearing N rows is no longer quadratic.
+- **`moveBefore` with feature-detect** — reorders preserve node state
+  (iframe/focus/animations) on Chrome 133+/Firefox 144+; identical
+  `insertBefore` fallback elsewhere.
+- **Marker-free single-root keyed entries** — a single-node row uses
+  the node itself as `start`/`end` (−2 text nodes per row).
 
 ### Fixed
 
-- **`onMount` pre-commit en wrappers** — transition, error-boundary,
-  portal y router llamaban `onMount` síncrono con el subárbol aún en un
-  fragment detached. Ahora se difiere hasta el commit real.
-- **`unmount()` idempotente** — `mount()` y `Template.mount()` ya no
-  disparan `onUnmount`/cleanup dos veces en doble unmount.
-- **Hydrate `warn-remount` saltaba el lifecycle** — el remount tras
-  mismatch usaba `render()._render()` crudo (sin `onInit`/`onMount`/
-  `onUnmount`). Ahora monta por `_mountComponent` completo.
-- **Error boundary descarta hooks huérfanos** — si el contenido lanza
-  durante mount, sus `onMount` diferidos se descartan en una sub-cola
-  aislada en vez de filtrarse al padre.
-- **`Range.deleteContents` patológico** — reconcile de keyed lists y el
-  direct-repeat compilado usaban `Range` para borrados masivos;
-  happy-dom/jsdom lo ejecutan ~37.000× más lento que sibling-walk.
-  Sustituido por walk de siblings O(n) en estable, `next/` y `next-2/`
-  (neutro en browsers; mismo patrón que Solid). `compiled-list-remove`
-  de 7.4 s a 0.03 ms en benchmark.
-- **`__elurCompose`/`__elurAttr` desenvuelven signals** — un signal en
-  attr compuesto producía `[object Object]` en cliente y SSR.
+- **Pre-commit `onMount` in wrappers** — transition, error-boundary,
+  portal and router called `onMount` synchronously while the subtree
+  was still in a detached fragment. It is now deferred until the real
+  commit.
+- **Idempotent `unmount()`** — `mount()` and `Template.mount()` no
+  longer fire `onUnmount`/cleanup twice on a double unmount.
+- **Hydrate `warn-remount` skipped the lifecycle** — post-mismatch
+  remount used raw `render()._render()` (no `onInit`/`onMount`/
+  `onUnmount`). It now mounts through the full `_mountComponent`.
+- **Error boundary discards orphan hooks** — if content throws during
+  mount, its deferred `onMount` hooks are discarded in an isolated
+  sub-queue instead of leaking to the parent.
+- **Pathological `Range.deleteContents`** — keyed-list reconcile and
+  the compiled direct-repeat used `Range` for bulk deletions;
+  happy-dom/jsdom run it ~37,000× slower than a sibling walk. Replaced
+  by an O(n) sibling walk in stable, `next/` and `next-2/` (neutral in
+  browsers; same pattern as Solid). `compiled-list-remove` went from
+  7.4 s to 0.03 ms in the benchmark.
+- **`__elurCompose`/`__elurAttr` unwrap signals** — a signal in a
+  composed attribute produced `[object Object]` on client and SSR.
 
 ### Changed
 
-- **Matriz G** — nueva suite `matrix-g.test.ts` parametrizada (2 tipos
-  de componente × ~15 contextos × invariantes de lifecycle) que corre
-  bajo las 3 líneas de engine (estable, `next`, `next-2`).
+- **Matrix G** — new parameterized `matrix-g.test.ts` suite (2
+  component types × ~15 contexts × lifecycle invariants) running under
+  all 3 engine lines (stable, `next`, `next-2`).
 
 ## v3.6.2
 

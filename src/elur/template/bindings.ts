@@ -314,6 +314,94 @@ export function _activateBindingsWithNodes(
                 continue;
             }
 
+            // `props=` — aplica un objeto de propiedades de elemento (partes de
+            // máquinas de estado, spreads): `on*` → evento (delegado cuando es
+            // posible), `style` objeto → estilos, `class`/`className` → class,
+            // `value`/`checked` → propiedad DOM, resto → setAttribute. Con
+            // valor función se re-aplica en un effect limpiando lo anterior.
+            if (attrName === "props") {
+                const appliedAttrs = new Set<string>();
+                const appliedEvents: Array<() => void> = [];
+                const appliedStyles = new Set<string>();
+
+                const clearApplied = () => {
+                    for (const d of appliedEvents) d();
+                    appliedEvents.length = 0;
+                    for (const n of appliedAttrs) element.removeAttribute(n);
+                    appliedAttrs.clear();
+                    for (const n of appliedStyles) (element as HTMLElement).style.removeProperty(n);
+                    appliedStyles.clear();
+                };
+
+                const applyProps = (obj: unknown) => {
+                    clearApplied();
+                    if (obj == null || typeof obj !== "object") return;
+                    const htmlEl = element as HTMLElement;
+                    for (const [key, v] of Object.entries(obj as Record<string, unknown>)) {
+                        // aria-*/data-* son atributos de valor: zag emite
+                        // `aria-expanded: false` esperando `aria-expanded="false"`.
+                        const valueAttr = key.startsWith("aria-") || key.startsWith("data-");
+                        if (v == null || (v === false && !valueAttr)) continue;
+                        if (key.length > 2 && key.charCodeAt(0) === 111 /* o */ && key.charCodeAt(1) === 110 /* n */ && typeof v === "function") {
+                            // Listeners DIRECTOS, no delegados: las máquinas
+                            // (zag) leen `event.currentTarget` — en delegación
+                            // el currentTarget real es `document` y rompe la
+                            // semántica que props-getters extranjeros esperan.
+                            const evName = key.slice(2).toLowerCase();
+                            const fn = v as EventListener;
+                            element.addEventListener(evName, fn);
+                            appliedEvents.push(() => element.removeEventListener(evName, fn));
+                            continue;
+                        }
+                        if (key === "style" && typeof v === "object") {
+                            for (const [sk, sv] of Object.entries(v as Record<string, unknown>)) {
+                                if (sv == null) continue;
+                                const prop = sk.includes("-") ? sk : sk.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+                                htmlEl.style.setProperty(prop, String(sv));
+                                appliedStyles.add(prop);
+                            }
+                            continue;
+                        }
+                        const name = key === "className" ? "class" : key;
+                        if ((name === "value" || name === "checked" || name === "selected") && name in element) {
+                            (element as any)[name] = v === true ? v : v ?? "";
+                            continue;
+                        }
+                        // Paridad con el path normal de atributos: el valor de
+                        // un objeto props puede arrastrar datos no-confiables —
+                        // URL attrs van por sanitizeUrl; srcdoc y nombres
+                        // inválidos se bloquean (innerHTML nunca se asigna —
+                        // setAttribute de un nombre así es inerte).
+                        if (name === "srcdoc" || /[\s"'/>=]/.test(name)) {
+                            console.warn(`[elur] props= skipped unsafe attribute name "${name}".`);
+                            continue;
+                        }
+                        // aria-*/data-* → siempre String(v) ("true"/"false"
+                        // son valores aria); booleanos HTML → `true` = "".
+                        const s = valueAttr ? String(v) : v === true ? "" : String(v);
+                        element.setAttribute(name, isUrlAttrName(name) ? sanitizeUrl(s) : s);
+                        appliedAttrs.add(name);
+                    }
+                };
+
+                if (typeof value === "function") {
+                    let queued = false;
+                    let pending: unknown;
+                    let isFirstRun = true;
+                    const dispose = effect(() => {
+                        pending = (value as () => unknown)();
+                        const update = () => { queued = false; applyProps(pending); };
+                        if (isFirstRun) { isFirstRun = false; update(); }
+                        else if (!queued) { queued = true; queueDOMWrite(update); }
+                    });
+                    disposes.push(() => { dispose(); clearApplied(); });
+                } else {
+                    applyProps(value);
+                    disposes.push(clearApplied);
+                }
+                continue;
+            }
+
             if (attrName === "show" || attrName === "hide") {
                 const htmlEl = element as HTMLElement;
                 let originalDisplay: string | null = null;
