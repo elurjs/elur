@@ -13,7 +13,8 @@ import {
 } from "../template/types.js";
 import { isUrlAttrName, sanitizeUrl } from "../template/sanitize.js";
 import { normalizeRepeatKey, serializeRepeatKey } from "../template/keyed.js";
-import { Signal, untrack } from "../reactivity.js";
+import { Signal, untrack, runWithOwner } from "../reactivity.js";
+import { isElurSlot } from "../component-kernel.js";
 import { isDerivedBinding } from "../template/types.js";
 
 // Local guards avoid sharing the same minified import binding name with
@@ -203,6 +204,12 @@ async function* renderValueChunks(value: unknown, state: RenderState): AsyncGene
             yield* renderValueChunks(item, state);
             if (state.markers) yield { type: "markup", value: "<!--elur-aiend-->", index: -1 };
         }
+        return;
+    }
+    // A.14: slot declarado — se renderiza bajo el owner del declarante,
+    // igual que en el cliente (node-binding).
+    if (isElurSlot(value)) {
+        yield* renderValueChunks(runWithOwner(value.owner, () => value.render()), state);
         return;
     }
     if ((typeof value === "object" || typeof value === "function") && value !== null) {

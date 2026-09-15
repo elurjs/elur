@@ -66,6 +66,7 @@ export function activateNodeBinding(
                 const cleanup = proto.mountDom({
                     parent: anchor.parentNode!,
                     before: anchor,
+                    deferOnMount: (fire) => _deferOnMount(fire),
                 });
                 if (cleanup) disposes.push(cleanup);
                 return;
@@ -117,13 +118,35 @@ export function activateNodeBinding(
             });
         } else if (Array.isArray(value)) {
             for (const item of value) {
-                if (isElurComponent(item)) {
-                    _mountComponentDeferred(item, anchor.parentNode!, anchor, postMountHooks, disposes);
-                } else if (isElurTemplate(item)) {
-                    item._render(anchor.parentNode!, anchor);
-                } else if (item != null && item !== false) {
+                let resolved = item;
+                let itemOwner: import("../reactivity.js").OwnerLike | null = null;
+                if (isElurSlot(resolved)) {
+                    itemOwner = resolved.owner;
+                    resolved = runWithOwner(itemOwner, () => (resolved as Slot).render());
+                }
+                if (isElurComponent(resolved)) {
+                    _mountComponentDeferred(resolved, anchor.parentNode!, anchor, postMountHooks, disposes);
+                } else if (isComponentInvocation(resolved)) {
+                    const inst = new ComponentInstance(resolved);
+                    inst.mount(anchor.parentNode!, anchor, {
+                        ctxSnapshot: _captureContextSnapshot(),
+                        declOwner: itemOwner,
+                        deferOnMount: (fire) => _deferOnMount(fire),
+                    });
+                    disposes.push(() => inst.unmount());
+                } else if (isElurTemplate(resolved)) {
+                    disposes.push(resolved._render(anchor.parentNode!, anchor));
+                } else if (resolved != null && typeof resolved === "object" && (resolved as Record<PropertyKey, unknown>)[ELUR_RENDER_PROTOCOL] != null) {
+                    const proto = (resolved as Record<PropertyKey, unknown>)[ELUR_RENDER_PROTOCOL] as { mountDom?: (ctx: import("./types.js").DomProtocolContext) => (() => void) | void };
+                    const cleanup = proto.mountDom?.({
+                        parent: anchor.parentNode!,
+                        before: anchor,
+                        deferOnMount: (fire) => _deferOnMount(fire),
+                    });
+                    if (cleanup) disposes.push(cleanup);
+                } else if (resolved != null && resolved !== false) {
                     anchor.parentNode!.insertBefore(
-                        document.createTextNode(String(item)),
+                        document.createTextNode(String(resolved)),
                         anchor
                     );
                 }
@@ -234,7 +257,11 @@ export function activateNodeBinding(
         } else if (v != null && typeof v === "object" && (v as Record<PropertyKey, unknown>)[ELUR_RENDER_PROTOCOL] != null) {
             const proto = (v as Record<PropertyKey, unknown>)[ELUR_RENDER_PROTOCOL] as { mountDom?: (ctx: import("./types.js").DomProtocolContext) => (() => void) | void };
             if (proto.mountDom) {
-                innerCleanup = proto.mountDom({ parent: anchor.parentNode!, before: anchor }) ?? null;
+                innerCleanup = proto.mountDom({
+                    parent: anchor.parentNode!,
+                    before: anchor,
+                    deferOnMount: (fire) => _deferOnMount(fire),
+                }) ?? null;
             } else {
                 textNode = document.createTextNode(String(v));
                 anchor.parentNode!.insertBefore(textNode, anchor);
@@ -272,12 +299,34 @@ export function activateNodeBinding(
         } else if (Array.isArray(v)) {
             const cleanups: Array<() => void> = [];
             for (const item of v) {
-                if (isElurComponent(item)) {
-                    cleanups.push(_mountComponent(item, anchor.parentNode!, anchor));
-                } else if (isElurTemplate(item)) {
-                    cleanups.push(item._render(anchor.parentNode!, anchor));
-                } else if (item != null && item !== false) {
-                    const t = document.createTextNode(String(item));
+                let resolved = item;
+                let itemOwner: import("../reactivity.js").OwnerLike | null = null;
+                if (isElurSlot(resolved)) {
+                    itemOwner = resolved.owner;
+                    resolved = runWithOwner(itemOwner, () => (resolved as Slot).render());
+                }
+                if (isElurComponent(resolved)) {
+                    cleanups.push(_mountComponent(resolved, anchor.parentNode!, anchor));
+                } else if (isComponentInvocation(resolved)) {
+                    const inst = new ComponentInstance(resolved);
+                    inst.mount(anchor.parentNode!, anchor, {
+                        ctxSnapshot,
+                        declOwner: itemOwner,
+                        deferOnMount: (fire) => _deferOnMount(fire),
+                    });
+                    cleanups.push(() => inst.unmount());
+                } else if (isElurTemplate(resolved)) {
+                    cleanups.push(resolved._render(anchor.parentNode!, anchor));
+                } else if (resolved != null && typeof resolved === "object" && (resolved as Record<PropertyKey, unknown>)[ELUR_RENDER_PROTOCOL] != null) {
+                    const proto = (resolved as Record<PropertyKey, unknown>)[ELUR_RENDER_PROTOCOL] as { mountDom?: (ctx: import("./types.js").DomProtocolContext) => (() => void) | void };
+                    const cleanup = proto.mountDom?.({
+                        parent: anchor.parentNode!,
+                        before: anchor,
+                        deferOnMount: (fire) => _deferOnMount(fire),
+                    });
+                    if (cleanup) cleanups.push(cleanup);
+                } else if (resolved != null && resolved !== false) {
+                    const t = document.createTextNode(String(resolved));
                     anchor.parentNode!.insertBefore(t, anchor);
                     cleanups.push(() => t.parentNode?.removeChild(t));
                 }

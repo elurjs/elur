@@ -1,7 +1,7 @@
 import { batch, createRoot, signal, type Signal } from "../reactivity.js";
 import { isElurComponent } from "../lifecycle.js";
 import { ComponentInstance, isComponentInvocation } from "../component-kernel.js";
-import { _mountComponentWithCtx } from "./mount-helpers.js";
+import { _deferOnMount, _mountComponentWithCtx } from "./mount-helpers.js";
 import { isElurTemplate, type KEntry, type KeyedList } from "./types.js";
 import { getSequence, _keyedItemsEqual, type RepeatKey } from "./keyed.js";
 import { _captureContextSnapshot } from "../context.js";
@@ -52,7 +52,10 @@ export function createKeyedMount(
                 // Invocación funcional: montar por el kernel — setup una vez,
                 // owner propio dentro del root del item.
                 const inst = new ComponentInstance(rendered);
-                inst.mount(parent, endMarker, { ctxSnapshot });
+                inst.mount(parent, endMarker, {
+                    ctxSnapshot,
+                    deferOnMount: (fire) => _deferOnMount(fire),
+                });
                 inner = () => inst.unmount();
             } else if (isElurTemplate(rendered)) {
                 inner = rendered._render(parent, endMarker);

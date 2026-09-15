@@ -4,6 +4,46 @@
 
 All notable changes to this project will be documented in this file.
 
+## v4.0.3
+
+Fixes for `Slot`/`ComponentInvocation`/`props=` parity across the three
+render paths (SSR, hydration, client updates) and for `onMount` running
+on detached DOM.
+
+- **SSR unwraps `Slot`** — `ctx.slot()` returned the raw marker object and
+  `renderValueChunks` fell through to `String(value)`, baking
+  `[object Object]` into server HTML. Slots now render under their
+  lexical owner (`runWithOwner`), matching the client. `props=${object}`
+  also expands into real attributes during SSR.
+- **Hydration unwraps `Slot`** — `hydrateNodeValue` returned `undefined`
+  for slots: the DOM was adopted but **no bindings activated** (dead
+  inputs/buttons inside any slot).
+- **Hydration applies `props=`** — `activateAttribute` serialized the
+  props object as a literal attribute (`props="[object Object]"`) and
+  silently dropped every `on*` listener inside it — all machine-backed
+  components (elur-ui) were inert after hydration. The `props=` logic is
+  now shared: `applyElementProps(element, value)` is used by both the
+  mount and hydration paths.
+- **Client updates mount invocations** — `mountNodeValue` and the
+  array branches in `node-binding` now handle `Slot`,
+  `ComponentInvocation` and `ELUR_RENDER_PROTOCOL.mountDom` items; they
+  previously fell through to `String(value)` → `[object Object]` text
+  on re-render (e.g. filtered lists of `Card(...)`).
+- **`mountDom` defers `onMount` to the outer commit** —
+  `DomProtocolContext` gains `deferOnMount`, forwarded into
+  `ComponentInstance.mount`. Previously the protocol path mounted with
+  no deferral, so `ctx.onMount` fired while the component DOM was still
+  inside the detached staging fragment (inert `<template>` document, no
+  `<body>`): DOM-measuring code — `getComputedStyle`,
+  `getBoundingClientRect`, floating-ui `autoUpdate`, zag machines —
+  crashed with `parameter 1 is not of type 'Element'`. Same deferral
+  added to keyed-list (`repeat()`) items and error-boundary fallback
+  mounts. When no mount scope is active, `onMount` fires immediately —
+  behavior on attached DOM is unchanged.
+
+Backward compatible: `deferOnMount` is optional in `DomProtocolContext`;
+custom `mountDom` implementations keep working unchanged.
+
 ## v4.0.2
 
 New reserved `props=` attribute in templates: applies the objects

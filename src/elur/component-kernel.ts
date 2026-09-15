@@ -338,7 +338,7 @@ export class ComponentInstance implements Disposable {
           opts,
         );
       } else if ("fallback" in res && res.fallback !== undefined) {
-        this._renderFallback(res.fallback, parent, before);
+        this._renderFallback(res.fallback, parent, before, opts?.deferOnMount);
       }
     } finally {
       // A.3.3/A.2.4: mountEnd balanceado — se emite haya éxito, rollback,
@@ -507,19 +507,21 @@ export class ComponentInstance implements Disposable {
     fallback: Renderable,
     parent: Node,
     before: Node | null,
+    deferOnMount?: (fire: () => void) => void,
   ): void {
     const r = asRenderable(fallback);
     if (r) r._render(parent, before);
     else if (typeof fallback === "string" || typeof fallback === "number") {
       parent.insertBefore(document.createTextNode(String(fallback)), before);
     } else if (Array.isArray(fallback)) {
-      for (const f of fallback) this._renderFallback(f, parent, before);
+      for (const f of fallback) this._renderFallback(f, parent, before, deferOnMount);
     }
     // ComponentInvocation / ElurComponent se montan por el camino normal.
     else if (fallback) {
       new ComponentInstance(fallback as ComponentInvocation<unknown>).mount(
         parent,
         before,
+        { deferOnMount },
       );
     }
   }
@@ -820,7 +822,7 @@ export class ComponentInvocation<P> {
       const inst = new ComponentInstance(this as ComponentInvocation<any>);
       // mount() resuelve `parent` caminando la cadena de owners — bajo el
       // swap, el caller corre dentro del owner del componente padre.
-      inst.mount(ctx.parent, ctx.before);
+      inst.mount(ctx.parent, ctx.before, { deferOnMount: ctx.deferOnMount });
       return () => inst.unmount();
     },
     // A.17 — SSR: setup + onServerRender + serialización; sin lifecycle DOM.

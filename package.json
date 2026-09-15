@@ -1,6 +1,6 @@
 {
     "name": "@elurjs/core",
-    "version": "4.0.2",
+    "version": "4.0.3",
     "description": "A lightweight, fully reactive framework — no virtual DOM, no compiler, just signals and tagged templates.",
     "license": "MIT",
     "author": "Deiver Vasquez",

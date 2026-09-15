@@ -206,6 +206,20 @@ describe("slots (A.14)", () => {
         expect(container.querySelector(".actions")!.textContent).toContain("save");
     });
 
+    it("arrays de invocaciones dentro de slots montan (no [object Object])", () => {
+        const Badge = defineComponent<{ label: string }>((p) => html`<span data-elur="badge">${() => p?.label}</span>`);
+        const Card = defineComponent((_p, ctx) => html`<div data-elur="card">${() => ctx.slot()}</div>`);
+        const container = document.createElement("div");
+        mountComponent(
+            Card({}, {
+                default: slot(() => html`<div>${["a", "b"].map((g) => Badge({ label: g }))}</div>`),
+            }),
+            container,
+        );
+        expect(container.querySelectorAll("[data-elur='badge']").length).toBe(2);
+        expect(container.textContent).not.toContain("object Object");
+    });
+
     it("el slot resuelve contexto del padre declarante (léxico)", () => {
         const KEY = createInjectionKey<string>("slot-ctx");
         // Child se declara en el slot del Root: aunque se monta DENTRO de
@@ -238,6 +252,18 @@ describe("SSR + hydrate de funciones (A.17/A.18)", () => {
         expect(out).toContain("7");
         // setup corre una vez en server y no hay lifecycle DOM
         expect(setup).toHaveBeenCalledTimes(1);
+    });
+
+    it("renderToString desenvuelve slots declarados (A.14)", async () => {
+        const Card = defineComponent((_p, ctx) =>
+            html`<div class="card">${() => ctx.slot()}</div>`,
+        );
+        const out = await renderToString(
+            Card({}, { default: slot(() => html`<b>contenido</b>`) }),
+            {},
+        );
+        expect(out).toContain("<b>contenido</b>");
+        expect(out).not.toContain("object Object");
     });
 
     it("onServerRender corre en SSR, onMount no (A.17)", async () => {

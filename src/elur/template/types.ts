@@ -78,6 +78,12 @@ export interface DomProtocolContext {
     readonly parent: Node;
     readonly before: Node | null;
     readonly context?: unknown;
+    /**
+     * Difiere el onMount al commit del render externo — necesario cuando
+     * `parent` es un fragment aún detached (los onMount no deben medir DOM
+     * desconectado: getComputedStyle/getBoundingClientRect fallan).
+     */
+    readonly deferOnMount?: (fire: () => void) => void;
 }
 
 /** Context passed to a custom value's `hydrateDom` protocol during hydration. */

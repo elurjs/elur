@@ -1,14 +1,15 @@
 import { _captureContextSnapshot, _popComponentContext, _pushComponentContext } from "../context.js";
 import { isElurComponent, type ElurComponent } from "../lifecycle.js";
-import { effect, createRoot, Signal, _bindSignal } from "../reactivity.js";
+import { effect, createRoot, Signal, _bindSignal, runWithOwner } from "../reactivity.js";
 import { isDerivedBinding } from "../template/types.js";
 import {
     ComponentInstance,
     isComponentInvocation,
+    isElurSlot,
     type ComponentInvocation,
 } from "../component-kernel.js";
 import { sanitizeUrl } from "../template/sanitize.js";
-import { activateDelegatedEvent, isDelegableEvent } from "../template/bindings.js";
+import { activateDelegatedEvent, applyElementProps, isDelegableEvent } from "../template/bindings.js";
 import {
     isKeyedList,
     isElurTemplate,
@@ -19,6 +20,7 @@ import {
     type ElurRef,
     type ElurTemplate,
     type TemplateDescriptor,
+    type DomProtocolContext,
 } from "../template/types.js";
 import {
     deserializeRepeatKey,
@@ -27,7 +29,7 @@ import {
     type RepeatKey,
 } from "../template/keyed.js";
 import { createKeyedMount, reconcileKeyedList } from "../template/keyed-diff.js";
-import { _mountComponent } from "../template/mount-helpers.js";
+import { _deferOnMount, _mountComponent } from "../template/mount-helpers.js";
 
 export interface HydrateOptions {
     mismatch?: "throw" | "warn-remount" | "remount";
@@ -346,6 +348,14 @@ function activateAttribute(
         return () => { reference.el = null; };
     }
 
+    // `props=` — SSR serializa las entradas no-función pero los listeners
+    // `on*` solo existen en el cliente: re-aplicar el objeto entero con la
+    // misma semántica del binding de mount (applyElementProps compartido).
+    if (name === "props") {
+        if (isDerivedBinding(value)) value = value.get;
+        return applyElementProps(element, value);
+    }
+
     const isProperty = (name === "value" || name === "checked" || name === "selected") && name in element;
     let firstRun = true;
     let pendingSync = false;
@@ -521,6 +531,13 @@ function hydrateNodeValue(
     keyedItems?: KeyedMarkerRange[],
     arrayItems?: MarkerRange[],
 ): (() => void) | undefined {
+    // A.14: slot declarado — se activa bajo el owner del declarante, igual
+    // que en mount (node-binding) y en SSR (renderValueChunks). Sin este
+    // branch el Slot cae al final y su DOM queda adoptado sin bindings.
+    if (isElurSlot(value)) {
+        const rendered = runWithOwner(value.owner, () => value.render());
+        return hydrateNodeValue(range, rendered, options, keyedItems, arrayItems);
+    }
     if (isKeyedList(value)) {
         const ctxSnapshot = _captureContextSnapshot();
         const adopted = adoptKeyedRange(value, keyedItems, options);
@@ -693,6 +710,10 @@ function removeKeyedMarker(marker: KeyedMarkerRange): void {
 
 function mountNodeValue(range: MarkerRange, value: unknown): (() => void) | undefined {
     if (value === null || value === undefined || value === false || value === true) return undefined;
+    if (isElurSlot(value)) {
+        const rendered = runWithOwner(value.owner, () => value.render());
+        return mountNodeValue(range, rendered);
+    }
     if (Array.isArray(value)) {
         const cleanups: Array<() => void> = [];
         for (const item of value) {
@@ -703,6 +724,20 @@ function mountNodeValue(range: MarkerRange, value: unknown): (() => void) | unde
     }
     if (isElurTemplate(value)) return value._render(range.end.parentNode!, range.end);
     if (isElurComponent(value)) return value.render()._render(range.end.parentNode!, range.end);
+    // ComponentInvocation y otros protocolos DOM (listas keyed, etc.): sin
+    // este check el objeto cae a String(value) → texto "[object Object]".
+    if (value != null && typeof value === "object") {
+        const protocol = (value as Record<PropertyKey, unknown>)[ELUR_RENDER_PROTOCOL] as
+            | { mountDom?: (ctx: DomProtocolContext) => (() => void) | void }
+            | undefined;
+        if (protocol?.mountDom) {
+            return protocol.mountDom({
+                parent: range.end.parentNode!,
+                before: range.end,
+                deferOnMount: (fire) => _deferOnMount(fire),
+            }) ?? undefined;
+        }
+    }
     const node = document.createTextNode(String(value));
     range.end.parentNode!.insertBefore(node, range.end);
     return () => node.parentNode?.removeChild(node);
