@@ -39,13 +39,18 @@ export function repeatLive<T>(
  * Mounts a single keyed item's rendered value before `endMarker` inside `parent`.
  * Used by the DOM renderer and the hydration renderer so both engines share the
  * exact same reconciliation semantics.
+ *
+ * Recibe un THUNK — `renderFn`/`renderItem` corren dentro del root del item, así
+ * los owners-side-effects del render (máquinas, effects, cleanups) pertenecen al
+ * item y se disponen con él, no con el effect del reconciliador.
  */
 export function createKeyedMount(
     ctxSnapshot: Map<unknown, unknown>[],
-): (rendered: unknown, parent: Node, endMarker: Node) => () => void {
-    return (rendered: unknown, parent: Node, endMarker: Node): (() => void) => {
+): (renderThunk: () => unknown, parent: Node, endMarker: Node) => () => void {
+    return (renderThunk: () => unknown, parent: Node, endMarker: Node): (() => void) => {
         let inner: (() => void) | void;
         const disposeOwner = createRoot((dispose) => {
+            const rendered = renderThunk();
             if (isElurComponent(rendered)) {
                 inner = _mountComponentWithCtx(rendered, parent, endMarker, ctxSnapshot);
             } else if (isComponentInvocation(rendered)) {
@@ -79,15 +84,15 @@ export function createKeyedMount(
  * trabajo en remove/move/clear. Multi-nodo/vacío conserva los markers.
  */
 function createKeyedEntry(
-    rendered: unknown,
+    renderThunk: () => unknown,
     frag: DocumentFragment,
-    mount: (rendered: unknown, parent: Node, endMarker: Node) => () => void,
+    mount: (renderThunk: () => unknown, parent: Node, endMarker: Node) => () => void,
 ): { start: Comment; end: Comment; cleanup: () => void } {
     const start = document.createTextNode("") as unknown as Comment;
     const end = document.createTextNode("") as unknown as Comment;
     frag.appendChild(start);
     frag.appendChild(end);
-    const cleanup = mount(rendered, frag, end);
+    const cleanup = mount(renderThunk, frag, end);
     const first = start.nextSibling;
     if (first !== null && first !== end && first === end.previousSibling) {
         frag.removeChild(start);
@@ -128,8 +133,8 @@ export interface KeyedDiffOptions {
     prevOrder: RepeatKey[];
     /** The current keyed list value (clásica o live). */
     list: KeyedList | LiveKeyedList;
-    /** Mounts a freshly rendered item into the DOM. */
-    mount: (rendered: unknown, parent: Node, endMarker: Node) => () => void;
+    /** Mounts a freshly rendered item into the DOM; the thunk runs inside the item's root owner. */
+    mount: (renderThunk: () => unknown, parent: Node, endMarker: Node) => () => void;
     /** Context snapshot for component mounts inside the effect. */
     ctxSnapshot?: Map<unknown, unknown>[];
     /** Called when a duplicate key is encountered. */
@@ -161,6 +166,21 @@ export function reconcileKeyedList(opts: KeyedDiffOptions): void {
     if (!parent) return;
 
     /**
+     * Thunk para `createKeyedEntry` — corre DENTRO del root del item (así los
+     * side-effects del render pertenecen al item) y captura las señales live
+     * creadas ahí para guardarlas en la entry.
+     */
+    const itemThunk = (
+        i: number,
+        holder: { itemSig?: Signal<unknown>; indexSig?: Signal<number> },
+    ): (() => unknown) => () => {
+        const r = renderItem(i);
+        holder.itemSig = r.itemSig;
+        holder.indexSig = r.indexSig;
+        return r.rendered;
+    };
+
+    /**
      * C.16.4 (clásico): entry cuya key sobrevivió pero cuyo item fue
      * reemplazado por otro objeto → remount in-place (los bindings
      * capturaron el item viejo). Las live no pasan por aquí: sus
@@ -177,8 +197,7 @@ export function reconcileKeyedList(opts: KeyedDiffOptions): void {
             node = next;
         }
         const frag = document.createDocumentFragment();
-        const { rendered } = renderItem(i);
-        const ne = createKeyedEntry(rendered, frag, mount);
+        const ne = createKeyedEntry(itemThunk(i, {}), frag, mount);
         state.set(key, { ...ne, item: list.items[i] });
         parent.insertBefore(frag, ref);
     };
@@ -223,10 +242,10 @@ export function reconcileKeyedList(opts: KeyedDiffOptions): void {
                 for (let i = 0; i < newKeyOrder.length; i++) {
                     const key = newKeyOrder[i];
                     const item = list.items[i];
-                    const { rendered, itemSig, indexSig } = renderItem(i);
-                    const entry = createKeyedEntry(rendered, frag, mount);
+                    const holder: { itemSig?: Signal<unknown>; indexSig?: Signal<number> } = {};
+                    const entry = createKeyedEntry(itemThunk(i, holder), frag, mount);
                     if (state.has(key)) opts.onDuplicateKey?.(key);
-                    state.set(key, { ...entry, item, itemSig, indexSig });
+                    state.set(key, { ...entry, item, ...holder });
                 }
             });
             parent.insertBefore(frag, anchor);
@@ -300,10 +319,10 @@ export function reconcileKeyedList(opts: KeyedDiffOptions): void {
                 batch(() => {
                     for (let m = pi; m <= nk; m++) {
                         const key = newKeyOrder[m];
-                        const { rendered, itemSig, indexSig } = renderItem(m);
-                        const entry = createKeyedEntry(rendered, frag, mount);
+                        const holder: { itemSig?: Signal<unknown>; indexSig?: Signal<number> } = {};
+                        const entry = createKeyedEntry(itemThunk(m, holder), frag, mount);
                         if (state.has(key)) opts.onDuplicateKey?.(key);
-                        state.set(key, { ...entry, item: list.items[m], itemSig, indexSig });
+                        state.set(key, { ...entry, item: list.items[m], ...holder });
                     }
                 });
                 parent.insertBefore(frag, refNode);
@@ -360,10 +379,10 @@ export function reconcileKeyedList(opts: KeyedDiffOptions): void {
         if (isNew) {
             const it = list.items[i];
             const frag = document.createDocumentFragment();
-            const { rendered, itemSig, indexSig } = renderItem(i);
-            const entry = createKeyedEntry(rendered, frag, mount);
+            const holder: { itemSig?: Signal<unknown>; indexSig?: Signal<number> } = {};
+            const entry = createKeyedEntry(itemThunk(i, holder), frag, mount);
             if (state.has(key)) opts.onDuplicateKey?.(key);
-            state.set(key, { ...entry, item: it, itemSig, indexSig });
+            state.set(key, { ...entry, item: it, ...holder });
             parent.insertBefore(frag, insertionPoint);
             insertionPoint = entry.start;
         } else {
@@ -463,7 +482,7 @@ export function liveList<T, K extends string | number>(opts: {
     const byKey = new Map<K, DeltaEntry<T>>();
     let parent: Node | null = null;
     let zoneEnd: Node | null = null;
-    let mountFn: ((r: unknown, p: Node, e: Node) => () => void) | null = null;
+    let mountFn: ((r: () => unknown, p: Node, e: Node) => () => void) | null = null;
 
     const api: DeltaList<T, K> = {
         __isKeyedList: true as const,
@@ -498,10 +517,15 @@ export function liveList<T, K extends string | number>(opts: {
             const ref = index < entries.length ? entries[index].start : zoneEnd;
             parent.insertBefore(sMarker, ref);
             parent.insertBefore(eMarker, ref);
-            const itemSig = signal(item);
-            const indexSig = signal(index);
-            const rendered = opts.render(() => itemSig.value, () => indexSig.value);
-            const cleanup = mountFn(rendered, parent, eMarker);
+            // Render dentro del root del item (via thunk) — los effects de
+            // `opts.render` pertenecen al item y mueren con él.
+            let itemSig!: Signal<T>;
+            let indexSig!: Signal<number>;
+            const cleanup = mountFn(() => {
+                itemSig = signal(item);
+                indexSig = signal(index);
+                return opts.render(() => itemSig.value, () => indexSig.value);
+            }, parent, eMarker);
             const entry: DeltaEntry<T> = { key, item, itemSig, indexSig, start: sMarker, end: eMarker, cleanup };
             entries.splice(index, 0, entry);
             byKey.set(key, entry);

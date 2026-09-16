@@ -4,6 +4,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## v4.0.4
+
+Fix for keyed-list item ownership and a new public export for keyed
+lists that update in place.
+
+- **Keyed lists run `renderFn`/`renderItem` inside the item's root
+  owner** — `repeat()`, `repeatLive()` and `liveList()` previously
+  evaluated the render callback inside the reconciler effect, so any
+  owner-bound side effect created there (machines, `effect()`,
+  `onCleanup`) was disposed on the next list update — e.g. a per-item
+  state machine was `stop()`ed while its DOM stayed mounted. The
+  render callback now runs inside the item's `createRoot`, matching
+  the documented "each item mounts under its own root owner"
+  contract. `liveList.insert` and the internal mount protocol use a
+  render thunk — caller-visible signatures are unchanged.
+- **`repeatLive` is now a public export** — keyed lists whose items
+  update in place via per-item signals (same key + new object →
+  bindings re-run, DOM preserved) instead of remounting. Ideal for
+  machine-backed items that must survive store republish (toasts).
+
 ## v4.0.3
 
 Fixes for `Slot`/`ComponentInvocation`/`props=` parity across the three

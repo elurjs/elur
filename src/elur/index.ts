@@ -1,7 +1,7 @@
 export { Signal, signal, effect, computed, batch, watch, untrack, nextTick, createRoot, getOwner, runWithOwner, onCleanup } from "./reactivity.js";
 export type { WatchOptions, OwnerLike } from "./reactivity.js";
-export { html, repeat, raw, ref, showWhen, portal, createPortalOutlet, portalOutlet, provideOutlet, injectOutlet, createErrorBoundary, transition, ELUR_TEMPLATE_DESCRIPTOR, ELUR_RENDER_PROTOCOL, templateFeatures } from "./template/index.js";
-export type { ElurTemplate, ElurMountHandle, KeyedList, ElurRef, PortalOutlet, ErrorFallback, TransitionOptions, TransitionContent, TemplateBindingContext, TemplateDescriptor, ElurRenderProtocol, ServerRenderProtocolContext, DomProtocolContext, HydrationProtocolContext } from "./template/index.js";
+export { html, repeat, repeatLive, raw, ref, showWhen, portal, createPortalOutlet, portalOutlet, provideOutlet, injectOutlet, createErrorBoundary, transition, ELUR_TEMPLATE_DESCRIPTOR, ELUR_RENDER_PROTOCOL, templateFeatures } from "./template/index.js";
+export type { ElurTemplate, ElurMountHandle, KeyedList, LiveKeyedList, ElurRef, PortalOutlet, ErrorFallback, TransitionOptions, TransitionContent, TemplateBindingContext, TemplateDescriptor, ElurRenderProtocol, ServerRenderProtocolContext, DomProtocolContext, HydrationProtocolContext } from "./template/index.js";
 export { mount } from "./component.js";
 export type { MountOptions } from "./component.js";
 export { ElurComponent } from "./lifecycle.js";

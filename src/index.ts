@@ -20,6 +20,7 @@ export {
     // Templates
     html,
     repeat,
+    repeatLive,
     raw,
     ref,
     showWhen,
@@ -104,6 +105,7 @@ export type {
     HydrationProtocolContext,
     MountOptions,
     KeyedList,
+    LiveKeyedList,
     ElurRef,
     PortalOutlet,
     ErrorFallback,

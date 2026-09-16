@@ -21,7 +21,9 @@ export { repeat, getSequence as _getKeyedSequence, _keyedItemsEqual } from "./ke
 export {
     createKeyedMount as _createKeyedMount,
     reconcileKeyedList as _reconcileKeyedList,
+    repeatLive,
 } from "./keyed-diff.js";
+export type { LiveKeyedList } from "./keyed-diff.js";
 export { _postMountScope, _postMountScopeSub, _deferOnMount } from "./mount-helpers.js";
 
 export { transition } from "./transitions.js";
