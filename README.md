@@ -24,7 +24,9 @@ Elur 4 runs a redesigned reactive engine — push-pull, versioned, glitch-free:
 - **Lazy computeds** — `computed()` re-evaluates on read only when a source actually changed; cold computeds cost nothing.
 - **Ownership** — `createRoot`, `getOwner`, `runWithOwner`, `onCleanup`: deterministic disposal of whole reactive subtrees.
 - **Scheduler** — render writes flush before user effects; long effect queues yield only when input is pending (`scheduler.yield`, Chromium).
-- **Live lists** — `repeatLive`, `liveList`, shallow-equal entry preservation, keyed diffing with O(1) owner cleanup.
+- **Live lists** — `repeatLive` (per-item signals — DOM survives same-key data refresh), shallow-equal entry preservation, keyed diffing with O(1) owner cleanup.
+- **Functional components** — `defineComponent(setup)` with live props (in-place updates for same definition + `key`), lexical `slot()`s, `ctx.onMount/onUnmount/onError/onServerRender`, and `mountComponent()` handles — same `ComponentInstance` kernel as `ElurComponent` classes.
+- **`props=` binding** — spreads a props object onto an element (state-machine prop getters like zag.js): `on*` → `addEventListener`, `className` → `class`, `style` objects, DOM properties, URL sanitization, SSR-safe.
 - **Compiled bindings** — `@elurjs/vite-plugin-elur` emits direct signal→DOM writes (no generic effect per binding) and compiled hydration.
 
 Same API surface — `signal`, `computed`, `effect`, `watch`, `html`, `repeat`, `ElurComponent`, `createRouter` all unchanged.
@@ -43,10 +45,11 @@ When you only need one module, import from subpaths:
 import { signal, effect } from "@elurjs/core/signals";
 import { createRouter } from "@elurjs/core/router";
 import { createStore } from "@elurjs/core/store";
+import { persistPlugin } from "@elurjs/core/plugins";
 import { createForm } from "@elurjs/core/form";
 import { suspend, lazy } from "@elurjs/core/async";
-import { html, repeat, transition } from "@elurjs/core/template";
-import { mount } from "@elurjs/core/component";
+import { html, repeat, repeatLive, transition } from "@elurjs/core/template";
+import { mount, defineComponent, slot, mountComponent } from "@elurjs/core/component";
 import { ElurComponent } from "@elurjs/core/lifecycle";
 import { provide, inject, createInjectionKey } from "@elurjs/core/context";
 import { enableDevTools } from "@elurjs/core/devtools";
@@ -57,7 +60,7 @@ This is optional: `import { ... } from "@elurjs/core"` remains fully supported.
 ## Quick Start
 
 ```typescript
-import { signal, html, ElurTemplate, ElurComponent, mount, createRouter, RouterView, Link, elurRouter } from "@elurjs/core";
+import { signal, html, ElurTemplate, ElurComponent, defineComponent, mount, createRouter, RouterView, Link, elurRouter } from "@elurjs/core";
 
 // --- Pages as function components (ElurTemplate) ---
 // Plain functions returning html`` are recommended for pages and
@@ -77,8 +80,16 @@ function UserPage(): ElurTemplate {
   return html`<h1>User: ${() => router.params.value.id}</h1>`;
 }
 
-// --- Stateful component as class component (ElurComponent) ---
-// Use a class when you need lifecycle hooks: onInit / onMount / onUnmount.
+// --- Stateful component: defineComponent (recommended) or ElurComponent ---
+// Both share the same ComponentInstance kernel. defineComponent gives you
+// setup() + ctx.onMount/onUnmount/onError + live props; the class gives you
+// onInit / onMount / onUnmount / onError overrides.
+
+const Counter = defineComponent<{ initial?: number }>((props, ctx) => {
+  const count = signal(props?.initial ?? 0);
+  ctx.onMount(() => () => console.log("unmount")); // post-commit, may return cleanup
+  return html`<button @click=${() => count.value++}>${() => count.value}</button>`;
+});
 
 class Clock extends ElurComponent {
   private time = signal(new Date().toLocaleTimeString());
@@ -123,15 +134,15 @@ Everything ships in a single zero-dependency import:
 | Category | APIs |
 |---|---|
 | **Reactivity** | `signal`, `computed`, `effect`, `batch`, `watch`, `untrack`, `nextTick`, `createRoot`, `getOwner`, `runWithOwner`, `onCleanup`, `constSignal` |
-| **Templates** | `` html` ` ``, `repeat`, `ref`, `portal`, `transition`, `showWhen` |
-| **Components** | `ElurTemplate` (function components), `ElurComponent` (lifecycle class), `mount`, children & named slots |
+| **Templates** | `` html` ` ``, `repeat`, `repeatLive`, `raw`, `ref`, `portal` (`createPortalOutlet`/`portalOutlet`/`provideOutlet`/`injectOutlet`), `transition`, `showWhen`, `props=` binding |
+| **Components** | `defineComponent` + `slot` + `mountComponent` (functional, live props), `ElurComponent` (lifecycle class), `ElurTemplate` (plain functions), `mount`, children & named slots |
 | **Router** | `createRouter`, `RouterView`, `Link`, `elurRouter`, `RouterKey`, guards, nested routes, named routes (`name` + `navigate({ name })`), `mount(..., { router })` |
 | **Forms** | `elurField`, `createForm`, `elurFieldArray`, built-in validators, programmatic value setting, Zod/Valibot interop |
 | **State** | `createStore`, `provide`, `inject`, `createInjectionKey` |
 | **Async** | `suspend` (with `invalidate` for re-fetching), `lazy` |
 | **Error handling** | `createErrorBoundary` |
 
-## Server-side rendering & hydration (v3)
+## Server-side rendering & hydration
 
 ```bash
 npm install @elurjs/core
