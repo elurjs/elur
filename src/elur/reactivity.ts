@@ -31,6 +31,8 @@ const _reactivityStateKey = Symbol.for("@elurjs/core/reactivity-state");
 interface _SharedReactivityState {
   /** Modo SSR — lo escribe el consumidor (kit `renderToString`), lo lee `isSSR()`. */
   ssr?: boolean;
+  /** Motores cargados — un token por copia del paquete (detección de duplicados). */
+  engines?: object[];
   [key: string]: unknown;
 }
 
@@ -48,6 +50,28 @@ function _sharedStateDefaults(): _SharedReactivityState {
     }
   } else {
     g[_reactivityStateKey] = _sharedStateDefaults();
+  }
+
+  // Cada copia del paquete es un motor independiente (internals module-local):
+  // los signals de una copia NO trackean en effects de otra. El fallo es
+  // silencioso — la lectura `.value` funciona, la suscripción no — así que
+  // registramos un token por copia y avisamos al detectar una segunda.
+  const state = g[_reactivityStateKey] as _SharedReactivityState;
+  const engines = (state.engines ??= []);
+  engines.push({});
+  if (engines.length > 1) {
+    console.warn(
+      "[elur] Multiple @elurjs/core instances detected. Each copy is an " +
+      "independent reactive engine: signals created by one copy will NOT " +
+      "retrigger effects/computeds created by another (direct .value reads " +
+      "still work, so the failure is silent — e.g. a template stays on " +
+      "\"pending\" forever). Common causes: nested node_modules with " +
+      "different versions, npm link / linked workspaces, or a dev bundler " +
+      "pre-bundling a dependency that inlines core. Fix: resolve to a " +
+      "single copy — `npm dedupe`, or in Vite `resolve.dedupe: " +
+      "[\"@elurjs/core\"]`. If this appeared right after an HMR update, " +
+      "reload the page."
+    );
   }
 }
 

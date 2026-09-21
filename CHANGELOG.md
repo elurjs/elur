@@ -4,6 +4,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## v4.0.5
+
+### Added
+
+- **Duplicate reactive-engine detection** — each `@elurjs/core` module
+  instance now registers itself in the shared reactivity state
+  (`Symbol.for("@elurjs/core/reactivity-state")`, `engines` array) and
+  logs a `console.warn` when a second engine is detected. In v4 every
+  package copy is an independent engine (module-local internals):
+  signals created by one copy do NOT retrigger effects/computeds
+  created by another — and the failure is silent, since direct `.value`
+  reads still work while subscription tracking doesn't (e.g. a template
+  bound to `@elurjs/query` signals stays on `"pending"` forever when two
+  copies end up in the bundle via nested `node_modules`, `npm link`, or
+  bundler pre-bundling). The warning names the cause and the fix
+  (`npm dedupe`, `resolve.dedupe: ["@elurjs/core"]`). Same approach as
+  Solid's "multiple instances" check.
+
 ## v4.0.4
 
 Fix for keyed-list item ownership and a new public export for keyed
