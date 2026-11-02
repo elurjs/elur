@@ -5,11 +5,15 @@
 // Run after `npm run build:lib`:
 //   npm run test:artifact
 import { readdirSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const libDir = resolve(here, "../dist/lib");
+// Dynamic import() needs a file:// URL on Windows (an absolute "D:\..." path
+// is parsed as the unsupported "d:" scheme). createRequire handles native
+// absolute paths, so only the ESM imports go through this helper.
+const importLib = (name) => import(pathToFileURL(resolve(libDir, name)).href);
 
 const missing = ["elur.js", "server.js", "hydrate.js"].filter(
     (name) => !readdirSync(libDir).includes(name),
@@ -19,9 +23,9 @@ if (missing.length > 0) {
     process.exit(1);
 }
 
-const { html, repeat } = await import(`${libDir}/elur.js`);
-const { renderToString, renderToChunks } = await import(`${libDir}/server.js`);
-const { hydrate } = await import(`${libDir}/hydrate.js`);
+const { html, repeat } = await importLib("elur.js");
+const { renderToString, renderToChunks } = await importLib("server.js");
+const { hydrate } = await importLib("hydrate.js");
 
 const failures = [];
 const check = (label, condition, detail = "") => {
