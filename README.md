@@ -2,8 +2,8 @@
 
 [![npm version](https://img.shields.io/npm/v/@elurjs/core.svg)](https://www.npmjs.com/package/@elurjs/core)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Tests](https://img.shields.io/badge/tests-766%20passing-brightgreen.svg)]()
-[![Coverage](https://img.shields.io/badge/coverage-95.86%25-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-831%20passing-brightgreen.svg)]()
+[![Coverage](https://img.shields.io/badge/coverage-90.7%25-brightgreen.svg)]()
 [![Bundle size](https://img.shields.io/badge/min%2Bgzip-~21%20KB-orange.svg)]()
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)]()
 [![Website](https://img.shields.io/badge/website-elur-indigo.svg)](https://elur.dev/)
@@ -129,11 +129,11 @@ mount(App(), "#app", { router });
 
 ## What's Included
 
-Everything ships in a single zero-dependency import:
+Everything ships in a single zero-dependency package:
 
 | Category | APIs |
 |---|---|
-| **Reactivity** | `signal`, `computed`, `effect`, `batch`, `watch`, `untrack`, `nextTick`, `createRoot`, `getOwner`, `runWithOwner`, `onCleanup`, `constSignal` |
+| **Reactivity** | `signal`, `computed`, `effect`, `batch`, `watch`, `untrack`, `nextTick`, `createRoot`, `getOwner`, `runWithOwner`, `onCleanup`; `constSignal` se importa desde `@elurjs/core/signals` |
 | **Templates** | `` html` ` ``, `repeat`, `repeatLive`, `raw`, `ref`, `portal` (`createPortalOutlet`/`portalOutlet`/`provideOutlet`/`injectOutlet`), `transition`, `showWhen`, `props=` binding |
 | **Components** | `defineComponent` + `slot` + `mountComponent` (functional, live props), `ElurComponent` (lifecycle class), `ElurTemplate` (plain functions), `mount`, children & named slots |
 | **Router** | `createRouter`, `RouterView`, `Link`, `elurRouter`, `RouterKey`, guards, nested routes, named routes (`name` + `navigate({ name })`), `mount(..., { router })` |
