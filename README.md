@@ -160,7 +160,7 @@ import { raw } from "@elurjs/core";
   scroll; keyed `repeat()` lists are adopted without recreating nodes.
 - Render protocols (`renderServer` / `mountDom` / `hydrateDom`) and `raw()` for
   explicit trusted HTML.
-- Minified with Oxc; validated by `npm run test:artifact`.
+- Minified with Oxc; validated by `bun run test:artifact`.
 
 ## Documentation
 

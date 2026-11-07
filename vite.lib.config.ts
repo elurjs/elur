@@ -67,7 +67,7 @@ function preserveModuleCopies(outDir: string): Plugin {
 
 // ── Library build configuration ───────────────────────────────────────────────
 //
-//   npm run build:lib
+//   bun run build:lib
 //
 // Produces:
 //   dist/lib/elur.js      — ES module  (primary)
@@ -88,7 +88,7 @@ export default defineConfig({
         // Minify with Oxc (Rolldown-native). The previous esbuild mangling
         // collided import bindings with callback parameters in shared chunks,
         // which broke SSR array rendering. Oxc does not reproduce the bug (the
-        // artifact is verified by `npm run test:artifact`). Vite 8 deprecated
+        // artifact is verified by `bun run test:artifact`). Vite 8 deprecated
         // `minify: "esbuild"` in favour of Oxc.
         minify: "oxc",
 

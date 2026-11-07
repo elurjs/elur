@@ -2,8 +2,8 @@
 // This guards the SSR array/hydration/keyed regressions that historically
 // appeared only in minified output (esbuild name mangling with shared chunks).
 //
-// Run after `npm run build:lib`:
-//   npm run test:artifact
+// Run after `bun run build:lib`:
+//   bun run test:artifact
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
@@ -19,7 +19,7 @@ const missing = ["elur.js", "server.js", "hydrate.js"].filter(
     (name) => !readdirSync(libDir).includes(name),
 );
 if (missing.length > 0) {
-    console.error(`[elur] Artifact smoke failed: missing minified entries ${missing.join(", ")}. Run "npm run build:lib" first.`);
+    console.error(`[elur] Artifact smoke failed: missing minified entries ${missing.join(", ")}. Run "bun run build:lib" first.`);
     process.exit(1);
 }
 

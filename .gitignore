@@ -27,3 +27,8 @@ coverage/
 # Playwright E2E artifacts
 test-results/
 playwright-report/
+
+# Package manager: Bun only (bun.lock)
+package-lock.json
+yarn.lock
+pnpm-lock.yaml

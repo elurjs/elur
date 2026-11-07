@@ -81,7 +81,7 @@ Ready to write some code? Awesome! Please follow the [Pull Request Workflow](#pu
 ### Prerequisites
 
 - **Node.js** >= 18.0.0
-- **Bun** (recommended) or **npm** as your package manager
+- **Bun** as your package manager (the repository uses `bun.lock`)
 - **Git**
 
 ### Getting Started
@@ -95,13 +95,9 @@ cd elur
 
 # 3. Install dependencies
 bun install
-# or
-npm install
 
 # 4. Run the tests to make sure everything works
 bun run test
-# or
-npm run test
 ```
 
 ### Available Scripts
@@ -191,10 +187,10 @@ git commit -m "WIP"
 
 Before submitting your Pull Request, please make sure:
 
-- [ ] Your code builds without errors (`npm run build:lib` or `bun run build:lib`)
-- [ ] All existing tests pass (`npm run test` or `bun run test`)
+- [ ] Your code builds without errors (`bun run build:lib`)
+- [ ] All existing tests pass (`bun run test`)
 - [ ] You've added tests for any new functionality
-- [ ] TypeScript type checking passes (`npm run typecheck` or `bun run typecheck`)
+- [ ] TypeScript type checking passes (`bun run typecheck`)
 - [ ] Your commits follow the [Conventional Commits](#commit-convention) convention
 - [ ] You've updated documentation if needed
 - [ ] Your PR description clearly explains what it does and why
@@ -220,7 +216,7 @@ All new features and bug fixes **must** include tests. We use [Vitest](https://v
 
 - **Test location**: Place tests in `src/__tests__/`
 - **File naming**: Use the pattern `<feature>.test.ts`
-- **Run tests**: `bun run test` or `npm run test`
+- **Run tests**: `bun run test`
 
 ```bash
 # Run all tests
