@@ -114,24 +114,28 @@ const effectQueue: Flushable[] = [];
 
 // --- Ownership (B.10 / A.11) --------------------------------------------------
 
+/** Nodo ligero poseíble por un Owner (bindings sin hijos propios). */
+export interface OwnedNode extends Disposable {
+  /** Owner que era activo cuando este nodo fue creado (árbol de owners). */
+  parent: OwnerLike | null;
+  /** Links intrusivos al sibling anterior/siguiente en la lista del padre. */
+  nextOwned: OwnedNode | null;
+  prevOwned: OwnedNode | null;
+}
+
 /** Cualquier cosa que pueda poseer consumidores: Owner raíz, Effect, Computed. */
-export interface OwnerLike {
+export interface OwnerLike extends OwnedNode {
   /**
    * Cabeza de la lista doblemente enlazada de hijos poseídos (effects,
    * computeds, sub-owners). Lista intrusiva — el unregistro de un hijo es
    * O(1) (antes: array con indexOf+splice O(n), que hacía el clear de
    * listas grandes O(n²) — el gap de `09_clear1k` en Krausest).
    */
-  childrenHead: (Disposable & OwnerLike) | null;
+  childrenHead: OwnedNode | null;
   /** Número de hijos vivos — `childCount` para diagnóstico/tests. */
   childCount: number;
   /** Cleanups registrados con onCleanup() durante la última evaluación. */
   cleanups: (() => void)[] | null;
-  /** Owner que era activo cuando este nodo fue creado (árbol de owners). */
-  parent: OwnerLike | null;
-  /** Links intrusivos al sibling anterior/siguiente en la lista del padre. */
-  nextOwned: (Disposable & OwnerLike) | null;
-  prevOwned: (Disposable & OwnerLike) | null;
   /**
    * A.16: boundary por owner — un consumidor sin handler propio burbujea
    * el error por la cadena de owners hasta que uno lo maneja (true).
@@ -145,12 +149,12 @@ export interface Disposable {
 
 /** Raíz de ownership explícita (un mount, un test, un sub-árbol). */
 export class Owner implements OwnerLike, Disposable {
-  childrenHead: (Disposable & OwnerLike) | null = null;
+  childrenHead: OwnedNode | null = null;
   childCount = 0;
   cleanups: (() => void)[] | null = null;
   parent: OwnerLike | null = null;
-  nextOwned: (Disposable & OwnerLike) | null = null;
-  prevOwned: (Disposable & OwnerLike) | null = null;
+  nextOwned: OwnedNode | null = null;
+  prevOwned: OwnedNode | null = null;
   onOwnerError?: (err: unknown) => boolean;
   private _disposed = false;
 
@@ -183,7 +187,7 @@ function disposeOwnerChildren(o: OwnerLike): void {
   }
 }
 
-function own(d: Disposable & OwnerLike): void {
+function own(d: OwnedNode): void {
   if (!activeOwner) return;
   d.parent = activeOwner;
   const head = activeOwner.childrenHead;
@@ -195,7 +199,7 @@ function own(d: Disposable & OwnerLike): void {
 }
 
 /** Des-registrar del padre — O(1) por links intrusivos. */
-function unown(d: Disposable & OwnerLike): void {
+function unown(d: OwnedNode): void {
   const p = d.parent;
   d.parent = null;
   if (d.prevOwned) d.prevOwned.nextOwned = d.nextOwned;
@@ -383,6 +387,8 @@ interface Link {
 interface ConsumerNode {
   state: number;
   sourcesHead: Link | null;
+  sourcesTail?: Link | null;
+  sourceCursor?: Link | null;
   /** Contador de evaluación — marca los links usados en esta pasada. */
   evalMark: number;
   live(): boolean;
@@ -489,22 +495,47 @@ function drainReleaseQueue(): void {
   }
 }
 
+function detachSourceLink(consumer: ConsumerNode, l: Link): void {
+  if (consumer.sourceCursor === l) consumer.sourceCursor = l.nextSource;
+  if (l.prevSource) l.prevSource.nextSource = l.nextSource;
+  else consumer.sourcesHead = l.nextSource;
+  if (l.nextSource) l.nextSource.prevSource = l.prevSource;
+  else if ("sourcesTail" in consumer) consumer.sourcesTail = l.prevSource;
+}
+
 function link(producer: ProducerNode, consumer: ConsumerNode): void {
   // B.12.4: producers estáticos nunca invalidan — no registramos la edge.
   if (producer.durable) return;
-  // Reutilizar el Link si ya existe (scan lineal — n de fuentes es típicamente
-  // pequeño; el orden de deps suele ser estable entre evaluaciones).
+  // Fast-path O(1) amortizado: las lecturas suelen repetirse en el mismo orden.
+  const cursor = consumer.sourceCursor ?? null;
+  if (cursor && cursor.source === producer) {
+    cursor.seenVersion = producer.version;
+    cursor.mark = consumer.evalMark;
+    consumer.sourceCursor = cursor.nextSource;
+    return;
+  }
+  const prev = cursor ? cursor.prevSource : (consumer.sourcesTail ?? null);
+  if (prev && prev.source === producer) {
+    prev.seenVersion = producer.version;
+    prev.mark = consumer.evalMark;
+    return;
+  }
+  // Fallback: el orden cambió o hubo branching; buscar en la lista existente.
   for (let l = consumer.sourcesHead; l; l = l.nextSource) {
     if (l.source === producer) {
       l.seenVersion = producer.version;
       l.mark = consumer.evalMark;
+      consumer.sourceCursor = l.nextSource;
       return;
     }
   }
   const l = allocLink(producer, consumer, producer.version, consumer.evalMark);
-  l.nextSource = consumer.sourcesHead;
-  if (consumer.sourcesHead) consumer.sourcesHead.prevSource = l;
-  consumer.sourcesHead = l;
+  l.nextSource = null;
+  const tail = consumer.sourcesTail ?? null;
+  l.prevSource = tail;
+  if (tail) tail.nextSource = l;
+  else consumer.sourcesHead = l;
+  consumer.sourcesTail = l;
   if (consumer.live()) {
     producerAddLink(producer, l);
     if (acquireQueue.length) drainAcquireQueue();
@@ -517,14 +548,13 @@ function sweep(consumer: ConsumerNode): void {
   while (l) {
     const next = l.nextSource;
     if (l.mark !== consumer.evalMark) {
-      if (l.prevSource) l.prevSource.nextSource = l.nextSource;
-      else consumer.sourcesHead = l.nextSource;
-      if (l.nextSource) l.nextSource.prevSource = l.prevSource;
+      detachSourceLink(consumer, l);
       producerRemoveLink(l.source, l);
       freeLink(l);
     }
     l = next;
   }
+  consumer.sourceCursor = null;
   if (releaseQueue.length) drainReleaseQueue();
 }
 
@@ -582,6 +612,7 @@ function evalComputed(c: Computed<any>): void {
   // Los hijos poseídos por la pasada anterior mueren antes de re-evaluar.
   if (c.childrenHead !== null || c.cleanups !== null) disposeOwnerChildren(c);
   c.evalMark++;
+  c.sourceCursor = c.sourcesHead;
   const prevConsumer = activeConsumer;
   const prevOwner = activeOwner;
   activeConsumer = c;
@@ -884,13 +915,55 @@ function scheduleFlushContinuation(): void {
   });
 }
 
+function flushRenderQueueOnly(): void {
+  while (renderCursor < renderQueue.length) {
+    if (++flushSteps > MAX_FLUSH_STEPS) {
+      clearQueues();
+      throw new Error(
+        "[elur] Maximum effect re-execution depth exceeded (possible infinite loop)."
+      );
+    }
+    const e = renderQueue[renderCursor++];
+    e.state &= ~ENQUEUED;
+    if (e.state & DISPOSED) continue;
+    if (e.state !== DIRTY && !stabilize(e)) {
+      e.state = CLEAN;
+      continue;
+    }
+    const gen = Math.floor(e._flush / 1024);
+    const runs = (gen === flushGeneration ? e._flush - gen * 1024 : 0) + 1;
+    e._flush = flushGeneration * 1024 + runs;
+    if (runs > MAX_RUNS_PER_FLUSH) {
+      clearQueues();
+      throw new ReactiveCycleError(e, runs);
+    }
+    e.run();
+  }
+}
+
 function flushEffects(): void {
-  // Re-entrante: si un write dentro de un effect encola más trabajo, lo
-  // procesa el MISMO bucle (o la continuación ya agendada tras un yield) —
-  // así el cap MAX_FLUSH_STEPS sí protege contra bucles de writes (antes
-  // cada flush anidado tenía su propio contador y el bucle reventaba por
-  // stack overflow en vez de por el guard).
-  if (flushing) return;
+  // Si el loop cedió (yieldControl), la continuación no está en el call stack:
+  // una interacción del usuario en esa ventana debe ver sus render writes
+  // inmediatamente en vez de esperar al fondo de la continuación.
+  if (flushing) {
+    if (flushContinuationScheduled && renderCursor < renderQueue.length) {
+      flushContinuationScheduled = false;
+      try {
+        flushRenderQueueOnly();
+      } catch (err) {
+        finishFlush();
+        throw err;
+      } finally {
+        if (renderCursor < renderQueue.length || effectCursor < effectQueue.length) {
+          scheduleFlushContinuation();
+        } else {
+          clearQueues();
+          finishFlush();
+        }
+      }
+    }
+    return;
+  }
   flushing = true;
   flushSteps = 0;
   stepsSinceYield = 0;
@@ -903,6 +976,17 @@ function flushEffects(): void {
   // Si el loop cedió, `flushing` sigue true durante el gap — writes reentrantes
   // encolan sin arrancar otro flush y la continuación los drena en orden.
   if (!flushContinuationScheduled) finishFlush();
+}
+
+/** @internal — símbolo para que wrappers (ReadonlySignal) expongan el producer real a bindings T1/T2. */
+export const _ELUR_SIGNAL_SOURCE = Symbol.for("@elurjs/core/signal-source");
+
+function unwrapSignalSource<T>(source: Signal<T>): Signal<T> {
+  let cur: Signal<T> = source;
+  while ((cur as unknown as Record<symbol, Signal<T> | undefined>)[_ELUR_SIGNAL_SOURCE]) {
+    cur = (cur as unknown as Record<symbol, Signal<T>>)[_ELUR_SIGNAL_SOURCE];
+  }
+  return cur;
 }
 
 // --- API -----------------------------------------------------------------------
@@ -950,9 +1034,7 @@ export class Signal<T> implements ProducerNode {
       const l = this.consumersHead;
       producerRemoveLink(this, l);
       // También quitar el link de la lista de sources del consumidor.
-      if (l.prevSource) l.prevSource.nextSource = l.nextSource;
-      else l.target.sourcesHead = l.nextSource;
-      if (l.nextSource) l.nextSource.prevSource = l.prevSource;
+      detachSourceLink(l.target, l);
       freeLink(l); // muerto de verdad: fuera de las dos listas
     }
     drainReleaseQueue();
@@ -964,13 +1046,15 @@ export class Signal<T> implements ProducerNode {
 export class Computed<T> extends Signal<T> implements ConsumerNode, OwnerLike {
   state: number = CLEAN;
   sourcesHead: Link | null = null;
+  sourcesTail: Link | null = null;
+  sourceCursor: Link | null = null;
   evalMark = 0;
   /** Último epoch en que se verificó fresco — sondeo O(1) para fríos. */
   lastCleanEpoch = -1;
-  childrenHead: (Disposable & OwnerLike) | null = null;
+  childrenHead: OwnedNode | null = null;
   childCount = 0;
-  nextOwned: (Disposable & OwnerLike) | null = null;
-  prevOwned: (Disposable & OwnerLike) | null = null;
+  nextOwned: OwnedNode | null = null;
+  prevOwned: OwnedNode | null = null;
   cleanups: (() => void)[] | null = null;
   parent: OwnerLike | null = null;
   _value: T | undefined;
@@ -1005,6 +1089,12 @@ export class Computed<T> extends Signal<T> implements ConsumerNode, OwnerLike {
   }
 
   peek(): T {
+    if (this.state & DISPOSED) return this._value as T;
+    if (!(this.flags & F_EVALUATED)) {
+      this.flags |= F_EVALUATED;
+      this.state = DIRTY;
+    }
+    ensureFreshComputed(this);
     return this._value as T;
   }
 
@@ -1020,13 +1110,13 @@ export class Computed<T> extends Signal<T> implements ConsumerNode, OwnerLike {
       // El link también sale de la lista de fuentes del consumidor — así
       // muere completo y puede reciclarse (antes quedaba colgado hasta el
       // próximo sweep del consumidor).
-      if (l.prevSource) l.prevSource.nextSource = l.nextSource;
-      else l.target.sourcesHead = l.nextSource;
-      if (l.nextSource) l.nextSource.prevSource = l.prevSource;
+      detachSourceLink(l.target, l);
       freeLink(l);
       l = next;
     }
     this.sourcesHead = null;
+    this.sourcesTail = null;
+    this.sourceCursor = null;
     drainReleaseQueue();
     unown(this);
   }
@@ -1035,11 +1125,13 @@ export class Computed<T> extends Signal<T> implements ConsumerNode, OwnerLike {
 class EffectNode implements ConsumerNode, OwnerLike {
   state: number = CLEAN;
   sourcesHead: Link | null = null;
+  sourcesTail: Link | null = null;
+  sourceCursor: Link | null = null;
   evalMark = 0;
-  childrenHead: (Disposable & OwnerLike) | null = null;
+  childrenHead: OwnedNode | null = null;
   childCount = 0;
-  nextOwned: (Disposable & OwnerLike) | null = null;
-  prevOwned: (Disposable & OwnerLike) | null = null;
+  nextOwned: OwnedNode | null = null;
+  prevOwned: OwnedNode | null = null;
   cleanups: (() => void)[] | null = null;
   parent: OwnerLike | null = null;
   flags = 0;
@@ -1064,12 +1156,15 @@ class EffectNode implements ConsumerNode, OwnerLike {
     if (this.state & RUNNING) {
       throw new Error("[elur] Effect re-entrante detectado.");
     }
-    if (typeof this._cleanup === "function") this._cleanup();
+    const prevCleanup = this._cleanup;
+    this._cleanup = undefined;
+    if (typeof prevCleanup === "function") prevCleanup();
     // Los hijos (effects/computeds/cleanups creados en la pasada anterior)
     // mueren antes de re-evaluar — evita leaks de computations anidadas.
     // Guard inline: la mayoría de los effects no posee nada — salta la llamada.
     if (this.childrenHead !== null || this.cleanups !== null) disposeOwnerChildren(this);
     this.evalMark++;
+    this.sourceCursor = this.sourcesHead;
     const prevConsumer = activeConsumer;
     const prevOwner = activeOwner;
     activeConsumer = this;
@@ -1105,7 +1200,9 @@ class EffectNode implements ConsumerNode, OwnerLike {
     if (this.flags & F_DEAD) return;
     this.flags |= F_DEAD;
     this.state = DISPOSED;
-    if (typeof this._cleanup === "function") this._cleanup();
+    const prevCleanup = this._cleanup;
+    this._cleanup = undefined;
+    if (typeof prevCleanup === "function") prevCleanup();
     disposeOwnerChildren(this);
     this.evalMark++;
     sweep(this);
@@ -1190,7 +1287,8 @@ export function watch<T>(
     source instanceof Signal ? () => source.value : source;
   let first = true;
   let old: T | undefined;
-  let stop: () => void = () => { };
+  let stopped = false;
+  let stop: () => void = () => { stopped = true; };
   stop = effect(() => {
     const v = getter();
     if (first) {
@@ -1204,6 +1302,7 @@ export function watch<T>(
     old = v;
     if (once) stop();
   });
+  if (stopped) stop();
   return stop;
 }
 
@@ -1225,19 +1324,23 @@ class TextBindingNode implements ConsumerNode, OwnerLike, Disposable {
   flags = F_RENDER;
   _flush = 0;
   sourcesHead: Link | null = null;
+  sourcesTail: Link | null = null;
+  sourceCursor: Link | null = null;
   evalMark = 0;
-  childrenHead: (Disposable & OwnerLike) | null = null;
+  childrenHead: OwnedNode | null = null;
   childCount = 0;
-  nextOwned: (Disposable & OwnerLike) | null = null;
-  prevOwned: (Disposable & OwnerLike) | null = null;
+  nextOwned: OwnedNode | null = null;
+  prevOwned: OwnedNode | null = null;
   cleanups: (() => void)[] | null = null;
   parent: OwnerLike | null = null;
   private _fn: () => unknown;
   private _node: { nodeValue: string | null };
+  private _errorHandler: ErrorHandler | null;
 
   constructor(fn: () => unknown, node: { nodeValue: string | null }) {
     this._fn = fn;
     this._node = node;
+    this._errorHandler = activeErrorHandler;
     own(this);
   }
 
@@ -1249,17 +1352,33 @@ class TextBindingNode implements ConsumerNode, OwnerLike, Disposable {
     if (this.flags & F_DEAD || this.state & RUNNING) return;
     if (this.childrenHead !== null || this.cleanups !== null) disposeOwnerChildren(this);
     this.evalMark++;
+    this.sourceCursor = this.sourcesHead;
     const prevConsumer = activeConsumer;
     const prevOwner = activeOwner;
     activeConsumer = this;
     activeOwner = this;
     this.state = RUNNING;
+    let threw = true;
     try {
       const v = this._fn();
       this._node.nodeValue = v == null || v === false ? "" : String(v);
+      threw = false;
+    } catch (err) {
+      if (this._errorHandler) {
+        this._errorHandler(err);
+        threw = false;
+      } else {
+        let handled = false;
+        for (let o: OwnerLike | null = this.parent; o; o = o.parent) {
+          if (o.onOwnerError?.(err)) { handled = true; break; }
+        }
+        if (handled) threw = false;
+        else throw err;
+      }
     } finally {
       activeConsumer = prevConsumer;
       activeOwner = prevOwner;
+      if (threw && this.state & RUNNING) this.state = DIRTY;
     }
     sweep(this);
     this.state = CLEAN;
@@ -1304,17 +1423,14 @@ export function _bindText(
  * el early-cutoff de stabilize() siga funcionando si la fuente es un Computed
  * (un T1 sobre computed recibe CHECK, no DIRTY).
  */
-class SignalBinding implements ConsumerNode, OwnerLike, Disposable {
+class SignalBinding implements ConsumerNode, OwnedNode {
   state = CLEAN;
   flags = F_RENDER;
   _flush = 0;
   sourcesHead: Link | null = null;
   evalMark = 0;
-  childrenHead: (Disposable & OwnerLike) | null = null;
-  childCount = 0;
-  nextOwned: (Disposable & OwnerLike) | null = null;
-  prevOwned: (Disposable & OwnerLike) | null = null;
-  cleanups: (() => void)[] | null = null;
+  nextOwned: OwnedNode | null = null;
+  prevOwned: OwnedNode | null = null;
   parent: OwnerLike | null = null;
   private _source: ProducerNode;
   private _link: Link | null = null;
@@ -1322,23 +1438,18 @@ class SignalBinding implements ConsumerNode, OwnerLike, Disposable {
   private _prev: unknown;
 
   constructor(source: Signal<unknown>, write: (v: unknown) => void) {
-    this._source = source;
+    const real = unwrapSignalSource(source);
+    this._source = real;
     this._write = write;
-    // `.value` (no peek) sólo para computeds: fuerza la evaluación lazy de
-    // los fríos — peek() devolvería _value crudo (stale). Signals planos van
-    // por peek: evita el closure + save/restore de untrack en el path caliente
-    // (un binding por fila en listas grandes).
-    this._prev = source instanceof Computed
-      ? untrack(() => source.value)
-      : (source as Signal<unknown>).peek();
+    this._prev = real.peek();
     write(this._prev);
     own(this);
-    if (!source.durable) {
-      const l = allocLink(source, this, source.version, 0);
+    if (!real.durable) {
+      const l = allocLink(real, this, real.version, 0);
       l.nextSource = null;
       this._link = l;
       this.sourcesHead = l;
-      producerAddLink(source, l);
+      producerAddLink(real, l);
       // La edge puede despertar un computed frío — drenar adquisiciones.
       if (acquireQueue.length) drainAcquireQueue();
     }
@@ -1351,7 +1462,7 @@ class SignalBinding implements ConsumerNode, OwnerLike, Disposable {
   run(): void {
     const v = (this._source as Signal<unknown>).peek();
     if (this._link) this._link.seenVersion = this._source.version;
-    if (v !== this._prev) {
+    if (!Object.is(v, this._prev)) {
       this._prev = v;
       this._write(v);
     }
@@ -1363,10 +1474,13 @@ class SignalBinding implements ConsumerNode, OwnerLike, Disposable {
     this.flags |= F_DEAD;
     this.state = DISPOSED;
     if (this._link) {
-      producerRemoveLink(this._source, this._link);
-      freeLink(this._link);
+      if (this.sourcesHead === this._link) {
+        producerRemoveLink(this._source, this._link);
+        freeLink(this._link);
+        this.sourcesHead = null;
+        if (releaseQueue.length) drainReleaseQueue();
+      }
       this._link = null;
-      this.sourcesHead = null;
     }
     unown(this);
   }
@@ -1391,17 +1505,14 @@ export function _bindSignal<T>(
  * evaluar tracked contaminaría al consumidor activo, ver bug de select1k),
  * compara el resultado y sólo escribe si cambió.
  */
-class DerivedBinding implements ConsumerNode, OwnerLike, Disposable {
+class DerivedBinding implements ConsumerNode, OwnedNode {
   state = CLEAN;
   flags = F_RENDER;
   _flush = 0;
   sourcesHead: Link | null = null;
   evalMark = 0;
-  childrenHead: (Disposable & OwnerLike) | null = null;
-  childCount = 0;
-  nextOwned: (Disposable & OwnerLike) | null = null;
-  prevOwned: (Disposable & OwnerLike) | null = null;
-  cleanups: (() => void)[] | null = null;
+  nextOwned: OwnedNode | null = null;
+  prevOwned: OwnedNode | null = null;
   parent: OwnerLike | null = null;
   private _source: ProducerNode;
   private _link: Link | null = null;
@@ -1414,18 +1525,19 @@ class DerivedBinding implements ConsumerNode, OwnerLike, Disposable {
     get: () => unknown,
     write: (v: unknown) => void,
   ) {
-    this._source = source;
+    const real = unwrapSignalSource(source);
+    this._source = real;
     this._get = get;
     this._write = write;
     this._prev = untrack(get);
     write(this._prev);
     own(this);
-    if (!source.durable) {
-      const l = allocLink(source, this, source.version, 0);
+    if (!real.durable) {
+      const l = allocLink(real, this, real.version, 0);
       l.nextSource = null;
       this._link = l;
       this.sourcesHead = l;
-      producerAddLink(source, l);
+      producerAddLink(real, l);
       if (acquireQueue.length) drainAcquireQueue();
     }
   }
@@ -1437,7 +1549,7 @@ class DerivedBinding implements ConsumerNode, OwnerLike, Disposable {
   run(): void {
     const v = untrack(this._get);
     if (this._link) this._link.seenVersion = this._source.version;
-    if (v !== this._prev) {
+    if (!Object.is(v, this._prev)) {
       this._prev = v;
       this._write(v);
     }
@@ -1449,10 +1561,13 @@ class DerivedBinding implements ConsumerNode, OwnerLike, Disposable {
     this.flags |= F_DEAD;
     this.state = DISPOSED;
     if (this._link) {
-      producerRemoveLink(this._source, this._link);
-      freeLink(this._link);
+      if (this.sourcesHead === this._link) {
+        producerRemoveLink(this._source, this._link);
+        freeLink(this._link);
+        this.sourcesHead = null;
+        if (releaseQueue.length) drainReleaseQueue();
+      }
       this._link = null;
-      this.sourcesHead = null;
     }
     unown(this);
   }

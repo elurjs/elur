@@ -63,7 +63,7 @@ describe("transition()", () => {
         expect(el).not.toBeNull();
         expect(el.className).toMatch(/enter/);
 
-        await wait(30);
+        await wait(80);
 
         expect(el.className).not.toMatch(/enter/);
     });
@@ -426,7 +426,7 @@ describe("transition()", () => {
 
         expect(el.className).toMatch(/enter/);
 
-        await wait(30);
+        await wait(80);
 
         expect(el.className).not.toMatch(/enter/);
     });

@@ -34,7 +34,7 @@ export function persistPlugin<T extends Record<string, unknown>>(
     } = {},
 ): ElurPlugin<T> {
     const {
-        storage = localStorage,
+        storage = typeof localStorage !== "undefined" ? localStorage : undefined,
         exclude = [],
         serialize = JSON.stringify,
         deserialize = JSON.parse,
@@ -42,6 +42,8 @@ export function persistPlugin<T extends Record<string, unknown>>(
     } = opts;
 
     return (store) => {
+        if (!storage) return () => { };
+
         untrack(async () => {
             try {
                 const raw = await storage.getItem(storageKey);
@@ -60,9 +62,9 @@ export function persistPlugin<T extends Record<string, unknown>>(
             }
         });
 
-        let timeoutId: ReturnType<typeof setTimeout>;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-        return watch(store.$stateSignal, (next) => {
+        const stopWatch = watch(store.$stateSignal, (next) => {
             const persist = () => {
                 try {
                     const toSave = exclude.length === 0
@@ -83,6 +85,11 @@ export function persistPlugin<T extends Record<string, unknown>>(
                 persist();
             }
         });
+
+        return () => {
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+            stopWatch();
+        };
     };
 }
 

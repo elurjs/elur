@@ -1,10 +1,16 @@
 import { _pushErrorHandler, _popErrorHandler } from "../reactivity.js";
 import { isElurComponent } from "../lifecycle.js";
-import type { ElurComponent } from "../lifecycle.js";
+import { isComponentInvocation } from "../component-kernel.js";
 import { _pushComponentContext, _popComponentContext } from "../context.js";
-import type { ElurTemplate, ElurMountHandle, ErrorFallback } from "./types.js";
-import { COMMENT } from "./types.js";
-import { _deferOnMount, _mountComponentSilent, _postMountScopeSub } from "./mount-helpers.js";
+import {
+    COMMENT,
+    ELUR_RENDER_PROTOCOL,
+    type ElurTemplate,
+    type ElurMountHandle,
+    type ErrorFallback,
+    type RenderableContent,
+} from "./types.js";
+import { _deferOnMount, _mountRenderable, _postMountScopeSub } from "./mount-helpers.js";
 
 // =============================================================================
 // --- Error Boundary ---
@@ -15,11 +21,50 @@ import { _deferOnMount, _mountComponentSilent, _postMountScopeSub } from "./moun
  * throws, the boundary tears down the broken subtree and renders `fallback`.
  */
 export function createErrorBoundary(
-    content: ElurTemplate | ElurComponent,
+    content: RenderableContent,
     fallback: ErrorFallback
 ): ElurTemplate {
-    return {
+    const resolveFallback = (err: unknown): RenderableContent =>
+        typeof fallback === "function" &&
+            !isElurComponent(fallback as object) &&
+            !isComponentInvocation(fallback as object)
+            ? (fallback as (err: unknown) => RenderableContent)(err)
+            : (fallback as RenderableContent);
+
+    const tpl: ElurTemplate = {
         __isElurTemplate: true as const,
+        [ELUR_RENDER_PROTOCOL]: {
+            async renderServer(ctx) {
+                try {
+                    const resolved = typeof content === "function" ? (content as () => unknown)() : content;
+                    return await ctx.render(resolved);
+                } catch (err) {
+                    try {
+                        return await ctx.render(resolveFallback(err));
+                    } catch {
+                        return '<div data-elur-error-boundary="fallback-failed">[elur] Error boundary fallback failed to render.</div>';
+                    }
+                }
+            },
+            hydrateDom(ctx) {
+                try {
+                    const resolved = typeof content === "function" ? (content as () => unknown)() : content;
+                    const cleanup = ctx.render(resolved);
+                    return typeof cleanup === "function" ? (cleanup as () => void) : undefined;
+                } catch {
+                    const end = ctx.bounds?.end ?? null;
+                    if (ctx.bounds) {
+                        let cur = ctx.bounds.start.nextSibling;
+                        while (cur && cur !== end) {
+                            const next = cur.nextSibling;
+                            cur.parentNode?.removeChild(cur);
+                            cur = next;
+                        }
+                    }
+                    return tpl._render(ctx.parent, end);
+                }
+            },
+        },
 
         mount(container: Element | string): ElurMountHandle {
             const el =
@@ -48,12 +93,9 @@ export function createErrorBoundary(
                 const liveParent = marker.parentNode;
                 if (!liveParent) return;
 
-                let fb: ElurTemplate | ElurComponent;
+                let fb: RenderableContent;
                 try {
-                    fb =
-                        typeof fallback === "function" && !isElurComponent(fallback as object)
-                            ? (fallback as (err: unknown) => ElurTemplate | ElurComponent)(err)
-                            : (fallback as ElurTemplate | ElurComponent);
+                    fb = resolveFallback(err);
                 } catch (e) {
                     console.error("[elur] Error boundary fallback threw while producing the fallback UI:", e);
                     activeCleanup = renderBrokenFallback(liveParent, before);
@@ -63,11 +105,7 @@ export function createErrorBoundary(
                 // Capture reactive errors from effects created inside the fallback.
                 _pushErrorHandler(fallbackReactiveErrorHandler);
                 try {
-                    if (isElurComponent(fb)) {
-                        activeCleanup = _mountComponentSilent(fb, liveParent, before);
-                    } else {
-                        activeCleanup = fb._render(liveParent, before);
-                    }
+                    activeCleanup = _mountRenderable(fb, liveParent, before, true);
                 } catch (e) {
                     console.error("[elur] Error boundary fallback threw during render:", e);
                     activeCleanup?.();
@@ -141,7 +179,7 @@ export function createErrorBoundary(
                             });
                         }
                     } else {
-                        activeCleanup = content._render(parent, before);
+                        activeCleanup = _mountRenderable(content, parent, before);
                     }
                 });
             } catch (err) {
@@ -167,4 +205,5 @@ export function createErrorBoundary(
             };
         },
     };
+    return tpl;
 }

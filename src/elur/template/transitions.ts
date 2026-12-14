@@ -1,9 +1,15 @@
-import { effect } from "../reactivity.js";
+import { _renderEffect, untrack } from "../reactivity.js";
 import { isElurComponent } from "../lifecycle.js";
-import type { ElurComponent } from "../lifecycle.js";
-import type { ElurTemplate, ElurMountHandle, TransitionContent } from "./types.js";
-import { COMMENT } from "./types.js";
-import { _mountComponentSilent } from "./mount-helpers.js";
+import { isComponentInvocation } from "../component-kernel.js";
+import {
+    COMMENT,
+    ELUR_RENDER_PROTOCOL,
+    type ElurTemplate,
+    type ElurMountHandle,
+    type RenderableContent,
+    type TransitionContent,
+} from "./types.js";
+import { _mountRenderable } from "./mount-helpers.js";
 
 // =============================================================================
 // --- TransitionOptions ---
@@ -111,8 +117,32 @@ export function transition(
 ): ElurTemplate {
     const cls = _resolveTransitionClasses(options);
 
-    return {
+    const tpl: ElurTemplate = {
         __isElurTemplate: true as const,
+        [ELUR_RENDER_PROTOCOL]: {
+            async renderServer(ctx) {
+                const resolved =
+                    typeof content === "function" &&
+                        !isElurComponent(content as unknown) &&
+                        !isComponentInvocation(content as unknown)
+                        ? untrack(content as () => RenderableContent | null)
+                        : (content as RenderableContent | null);
+                if (resolved == null) return "";
+                return ctx.render(resolved);
+            },
+            hydrateDom(ctx) {
+                const end = ctx.bounds?.end ?? null;
+                if (ctx.bounds) {
+                    let cur = ctx.bounds.start.nextSibling;
+                    while (cur && cur !== end) {
+                        const next = cur.nextSibling;
+                        cur.parentNode?.removeChild(cur);
+                        cur = next;
+                    }
+                }
+                return tpl._render(ctx.parent, end);
+            },
+        },
 
         mount(container: Element | string): ElurMountHandle {
             const el =
@@ -125,32 +155,32 @@ export function transition(
 
         _render(parent: Node, before: Node | null): () => void {
             const marker = document.createComment(COMMENT.TRANSITION);
+            const endMarker = document.createComment(`${COMMENT.TRANSITION}-end`);
             parent.insertBefore(marker, before);
+            parent.insertBefore(endMarker, before);
 
             let contentCleanup: (() => void) | null = null;
             let leaveCleanup: (() => void) | null = null;
             let leaveGen = 0;
             let isFirstRender = true;
 
-            /** Find first Element node between `marker` and `before`. */
+            /** Find first Element node bounded strictly between `marker` and `endMarker`. */
             const getEl = (): Element | null => {
                 let node: Node | null = marker.nextSibling;
-                while (node && node !== before) {
+                while (node && node !== endMarker) {
                     if (node.nodeType === Node.ELEMENT_NODE) return node as Element;
                     node = node.nextSibling;
                 }
                 return null;
             };
 
-            function mountContent(tpl: ElurTemplate | ElurComponent): () => void {
-                if (isElurComponent(tpl)) {
-                    return _mountComponentSilent(tpl as ElurComponent, parent, before);
-                }
-                return (tpl as ElurTemplate)._render(parent, before);
+            function mountContent(tpl: RenderableContent): () => void {
+                const liveParent = endMarker.parentNode ?? parent;
+                return _mountRenderable(tpl, liveParent, endMarker, true);
             }
 
             /** Mount content and play enter animation (does NOT block). */
-            const doEnter = (tpl: ElurTemplate | ElurComponent, skipAnim = false): void => {
+            const doEnter = (tpl: RenderableContent, skipAnim = false): void => {
                 leaveGen++;
                 if (leaveCleanup) {
                     leaveCleanup();
@@ -212,11 +242,15 @@ export function transition(
 
             let disposeWatcher: (() => void) | null = null;
 
-            if (typeof content === "function" && !isElurComponent(content as unknown)) {
-                const getter = content as () => ElurTemplate | ElurComponent | null;
-                let prevVal: ElurTemplate | ElurComponent | null = null;
+            if (
+                typeof content === "function" &&
+                !isElurComponent(content as unknown) &&
+                !isComponentInvocation(content as unknown)
+            ) {
+                const getter = content as () => RenderableContent | null;
+                let prevVal: RenderableContent | null = null;
 
-                disposeWatcher = effect(() => {
+                disposeWatcher = _renderEffect(() => {
                     const val = getter();
                     const wasNull = prevVal === null;
                     const isNull = val === null;
@@ -237,7 +271,7 @@ export function transition(
                 });
                 isFirstRender = false;
             } else {
-                doEnter(content as ElurTemplate | ElurComponent);
+                doEnter(content as RenderableContent);
             }
 
             return () => {
@@ -248,7 +282,9 @@ export function transition(
                 contentCleanup = null;
                 leaveCleanup = null;
                 marker.remove();
+                endMarker.remove();
             };
         },
     };
+    return tpl;
 }

@@ -2,8 +2,8 @@
 
 [![npm version](https://img.shields.io/npm/v/@elurjs/core.svg)](https://www.npmjs.com/package/@elurjs/core)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Tests](https://img.shields.io/badge/tests-831%20passing-brightgreen.svg)]()
-[![Coverage](https://img.shields.io/badge/coverage-90.7%25-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/tests-946%20passing-brightgreen.svg)]()
+[![Coverage](https://img.shields.io/badge/coverage-93.8%25-brightgreen.svg)]()
 [![Bundle size](https://img.shields.io/badge/min%2Bgzip-~21%20KB-orange.svg)]()
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)]()
 [![Website](https://img.shields.io/badge/website-elur-indigo.svg)](https://elur.dev/)
@@ -24,9 +24,9 @@ Elur 4 runs a redesigned reactive engine — push-pull, versioned, glitch-free:
 - **Lazy computeds** — `computed()` re-evaluates on read only when a source actually changed; cold computeds cost nothing.
 - **Ownership** — `createRoot`, `getOwner`, `runWithOwner`, `onCleanup`: deterministic disposal of whole reactive subtrees.
 - **Scheduler** — render writes flush before user effects; long effect queues yield only when input is pending (`scheduler.yield`, Chromium).
-- **Live lists** — `repeatLive` (per-item signals — DOM survives same-key data refresh), shallow-equal entry preservation, keyed diffing with O(1) owner cleanup.
+- **Live lists** — `repeatLive` (per-item signals — DOM survives same-key data refresh), `liveList` (delta list mutations), shallow-equal entry preservation, keyed diffing with O(1) owner cleanup.
 - **Functional components** — `defineComponent(setup)` with live props (in-place updates for same definition + `key`), lexical `slot()`s, `ctx.onMount/onUnmount/onError/onServerRender`, and `mountComponent()` handles — same `ComponentInstance` kernel as `ElurComponent` classes.
-- **`props=` binding** — spreads a props object onto an element (state-machine prop getters like zag.js): `on*` → `addEventListener`, `className` → `class`, `style` objects, DOM properties, URL sanitization, SSR-safe.
+- **Expressive templates** — `svg\`\`` for SVG-namespaced subtemplates, `.prop=` for direct DOM/Web Component property binding, and `props=` object spread (state-machine prop getters like zag.js) with URL and XSS sanitization across client & SSR.
 - **Compiled bindings** — `@elurjs/vite-plugin-elur` emits direct signal→DOM writes (no generic effect per binding) and compiled hydration.
 
 Same API surface — `signal`, `computed`, `effect`, `watch`, `html`, `repeat`, `ElurComponent`, `createRouter` all unchanged.
@@ -42,17 +42,19 @@ npm install @elurjs/core
 When you only need one module, import from subpaths:
 
 ```typescript
-import { signal, effect } from "@elurjs/core/signals";
-import { createRouter } from "@elurjs/core/router";
+import { signal, constSignal, effect } from "@elurjs/core/signals";
+import { createRouter, RouterView, Link } from "@elurjs/core/router";
 import { createStore } from "@elurjs/core/store";
 import { persistPlugin } from "@elurjs/core/plugins";
 import { createForm } from "@elurjs/core/form";
-import { suspend, lazy } from "@elurjs/core/async";
-import { html, repeat, repeatLive, transition } from "@elurjs/core/template";
+import { suspend, lazy, invalidateSuspenseCache } from "@elurjs/core/async";
+import { html, svg, repeat, repeatLive, liveList, transition } from "@elurjs/core/template";
 import { mount, defineComponent, slot, mountComponent } from "@elurjs/core/component";
 import { ElurComponent } from "@elurjs/core/lifecycle";
 import { provide, inject, createInjectionKey } from "@elurjs/core/context";
 import { enableDevTools } from "@elurjs/core/devtools";
+import { renderToString, renderToChunks } from "@elurjs/core/server";
+import { hydrate } from "@elurjs/core/hydrate";
 ```
 
 This is optional: `import { ... } from "@elurjs/core"` remains fully supported.
@@ -133,14 +135,53 @@ Everything ships in a single zero-dependency package:
 
 | Category | APIs |
 |---|---|
-| **Reactivity** | `signal`, `computed`, `effect`, `batch`, `watch`, `untrack`, `nextTick`, `createRoot`, `getOwner`, `runWithOwner`, `onCleanup`; `constSignal` se importa desde `@elurjs/core/signals` |
-| **Templates** | `` html` ` ``, `repeat`, `repeatLive`, `raw`, `ref`, `portal` (`createPortalOutlet`/`portalOutlet`/`provideOutlet`/`injectOutlet`), `transition`, `showWhen`, `props=` binding |
-| **Components** | `defineComponent` + `slot` + `mountComponent` (functional, live props), `ElurComponent` (lifecycle class), `ElurTemplate` (plain functions), `mount`, children & named slots |
-| **Router** | `createRouter`, `RouterView`, `Link`, `elurRouter`, `RouterKey`, guards, nested routes, named routes (`name` + `navigate({ name })`), `mount(..., { router })` |
-| **Forms** | `elurField`, `createForm`, `elurFieldArray`, built-in validators, programmatic value setting, Zod/Valibot interop |
-| **State** | `createStore`, `provide`, `inject`, `createInjectionKey` |
-| **Async** | `suspend` (with `invalidate` for re-fetching), `lazy` |
+| **Reactivity** | `signal`, `constSignal`, `computed`, `effect`, `batch`, `watch`, `untrack`, `nextTick`, `createRoot`, `getOwner`, `runWithOwner`, `onCleanup`, `ReactiveCycleError` |
+| **Templates** | `` html` ` ``, `` svg` ` ``, `.prop=`, `props=`, `repeat`, `repeatLive`, `liveList`, `raw`, `ref`, `portal` (`createPortalOutlet`/`portalOutlet`/`provideOutlet`/`injectOutlet`), `transition`, `showWhen` |
+| **Components** | `defineComponent` + `slot` + `mountComponent` (functional, live props), `ElurComponent` (`ComponentController`), `ElurTemplate` (plain functions), `mount`, children & named slots |
+| **Router** | `createRouter` (`history`/`hash`/`memory` modes + `dispose()`), `RouterView` (layout preservation), `Link` (`LinkOptions`), `elurRouter`, `RouterKey`, inherited nested guards & `meta`, named routes |
+| **Forms** | `elurField`, `createForm` (`onSubmitError`), `elurFieldArray`, built-in validators, programmatic value setting, Zod/Valibot interop |
+| **State** | `createStore`, `persistPlugin`, `loggerPlugin`, `guardPlugin`, `bridgePlugin`, `provide`, `inject`, `createInjectionKey` |
+| **Async** | `suspend` (`AbortSignal`, `invalidate`, SSR support, `invalidateSuspenseCache`, `configureSuspenseCache`), `lazy` (class & functional components) |
 | **Error handling** | `createErrorBoundary` |
+
+## Templates, Routing & Async Highlights
+
+```typescript
+import { signal, html, svg, createRouter, Link, suspend, invalidateSuspenseCache } from "@elurjs/core";
+
+// Direct DOM / Web Component property binding (`.prop=`) and SVG subtemplates (`svg\`\``)
+const indeterminate = signal(true);
+const radius = signal(10);
+const view = html`
+  <input type="checkbox" .indeterminate=${() => indeterminate.value} />
+  <svg viewBox="0 0 24 24">
+    ${svg`<circle cx="12" cy="12" r=${() => String(radius.value)}></circle>`}
+  </svg>
+`;
+
+// Memory router for SSR/tests + LinkOptions + deterministic cleanup
+const router = createRouter(
+  [{ path: "/about", name: "about", component: () => html`<h1>About</h1>` }],
+  { mode: "memory", initialPath: "/" },
+);
+const navLink = new Link({ name: "about" }, "About", {
+  router,
+  class: "nav-link",
+  activeClass: "is-active",
+});
+router.dispose();
+
+// Race-safe suspend() with AbortSignal, SSR awaiting, and cache invalidation
+const userView = suspend(
+  async (ctx) => {
+    const res = await fetch("/api/user", { signal: ctx?.signal });
+    return res.json();
+  },
+  (user) => html`<p>${user.name}</p>`,
+  { cacheKey: "user", staleTime: 30_000 },
+);
+invalidateSuspenseCache("user");
+```
 
 ## Server-side rendering & hydration
 

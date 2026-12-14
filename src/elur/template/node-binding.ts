@@ -25,7 +25,7 @@ import {
     _deferOnMount,
 } from "./mount-helpers.js";
 import { createKeyedMount, reconcileKeyedList } from "./keyed-diff.js";
-import { queueDomWrite } from "./dom-write.js";
+import { queueDomWrite, cancelDomWrite } from "./dom-write.js";
 
 // =============================================================================
 // --- Reactive node binding ---
@@ -179,6 +179,7 @@ export function activateNodeBinding(
     const keyedMount = createKeyedMount(ctxSnapshot);
 
     let _textQueued = false;
+    let _disposed = false;
     let _pendingText = "";
     let _isFirstText = true;
 
@@ -189,14 +190,16 @@ export function activateNodeBinding(
             _pendingText = String(v);
 
             const update = () => {
+                if (_disposed || !_textQueued) return;
                 _textQueued = false;
                 if (innerCleanup) {
                     innerCleanup();
                     innerCleanup = null;
                 }
                 if (!textNode) {
+                    if (!anchor.parentNode) return;
                     textNode = document.createTextNode(_pendingText);
-                    anchor.parentNode!.insertBefore(textNode, anchor);
+                    anchor.parentNode.insertBefore(textNode, anchor);
                 } else {
                     textNode.nodeValue = _pendingText;
                 }
@@ -204,6 +207,7 @@ export function activateNodeBinding(
 
             if (_isFirstText) {
                 _isFirstText = false;
+                _textQueued = true;
                 update();
             } else if (!_textQueued) {
                 _textQueued = true;
@@ -212,7 +216,10 @@ export function activateNodeBinding(
             return;
         }
 
-        _textQueued = false;
+        if (_textQueued) {
+            _textQueued = false;
+            cancelDomWrite(anchor);
+        }
         _isFirstText = false;
 
         if (textNode) {
@@ -339,6 +346,11 @@ export function activateNodeBinding(
     });
 
     disposes.push(() => {
+        _disposed = true;
+        if (_textQueued) {
+            _textQueued = false;
+            cancelDomWrite(anchor);
+        }
         dispose();
         if (innerCleanup) {
             innerCleanup();

@@ -1,10 +1,10 @@
 import { _debugGetRouterInternal } from "./router.js";
 import {
-    _setComponentDebugHooks,
+    _addComponentDebugHooks,
     type ElurComponent,
 } from "./lifecycle.js";
 import {
-    _setSignalDebugHooks,
+    _addSignalDebugHooks,
     type Signal,
 } from "./reactivity.js";
 
@@ -26,6 +26,8 @@ interface _DevToolsState {
     panel: HTMLDivElement | null;
     content: HTMLDivElement | null;
     dispose: (() => void) | null;
+    removeSignalHooks: (() => void) | null;
+    removeComponentHooks: (() => void) | null;
     renderKeys: Record<_DevToolsTab, string>;
     scrollMemo: Record<_DevToolsTab, { top: number; left: number }>;
 }
@@ -39,6 +41,8 @@ const _state: _DevToolsState = {
     panel: null,
     content: null,
     dispose: null,
+    removeSignalHooks: null,
+    removeComponentHooks: null,
     renderKeys: { signals: "", components: "", router: "" },
     scrollMemo: {
         signals: { top: 0, left: 0 },
@@ -140,7 +144,7 @@ export function _listSignals(): _SignalSnapshot[] {
         const meta = _signalMeta.get(s);
         if (!meta) continue;
 
-        const subCount = (s as unknown as { _subs?: Set<() => void> })._subs?.size ?? 0;
+        const subCount = (s as unknown as { liveCount?: number }).liveCount ?? 0;
 
         out.push({
             id: meta.id,
@@ -164,12 +168,16 @@ function _componentName(inst: ElurComponent): string {
 }
 
 function _componentSlotNames(inst: ElurComponent): string[] {
+    const debugSlotFn = (inst as unknown as { _debugSlotNames?: () => string[] })._debugSlotNames;
+    if (typeof debugSlotFn === "function") return debugSlotFn.call(inst);
     const slots = (inst as unknown as { _slots?: unknown })._slots;
     if (!(slots instanceof Map)) return [];
     return Array.from(slots.keys()).map((k) => String(k));
 }
 
 function _componentProps(inst: ElurComponent): Record<string, unknown> {
+    const debugPropsFn = (inst as unknown as { _debugProps?: () => Record<string, unknown> })._debugProps;
+    if (typeof debugPropsFn === "function") return debugPropsFn.call(inst);
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(inst as unknown as Record<string, unknown>)) {
         if (
@@ -594,8 +602,10 @@ export function disableDevTools(): void {
         _state.refreshId = null;
     }
 
-    _setSignalDebugHooks(null);
-    _setComponentDebugHooks(null);
+    _state.removeSignalHooks?.();
+    _state.removeSignalHooks = null;
+    _state.removeComponentHooks?.();
+    _state.removeComponentHooks = null;
     _resetDevtoolsStores();
 
     if (_state.root?.parentNode) {
@@ -642,7 +652,7 @@ export function enableDevTools(options: DevToolsOptions = {}): { disable: () => 
         if (meta) _trimSignalHistory(meta);
     }
 
-    _setSignalDebugHooks({
+    _state.removeSignalHooks = _addSignalDebugHooks({
         onCreate(signal, initialValue) {
             _ensureSignalMeta(signal, initialValue);
         },
@@ -655,7 +665,7 @@ export function enableDevTools(options: DevToolsOptions = {}): { disable: () => 
         },
     });
 
-    _setComponentDebugHooks({
+    _state.removeComponentHooks = _addComponentDebugHooks({
         onMountStart(inst) {
             let id = _componentIds.get(inst);
             if (id == null) {

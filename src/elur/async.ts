@@ -1,6 +1,13 @@
 import { signal, effect, Signal } from "./reactivity.js";
 import { ElurComponent } from "./lifecycle.js";
-import { type ElurTemplate, html, isElurTemplate } from "./template/index.js";
+import type { ComponentInvocation } from "./component-kernel.js";
+import {
+    ELUR_RENDER_PROTOCOL,
+    type ElurTemplate,
+    type ElurRenderProtocol,
+    type ServerRenderProtocolContext,
+} from "./template/types.js";
+import { html, isElurTemplate } from "./template/index.js";
 
 // --- Types ---
 
@@ -9,9 +16,11 @@ type AsyncState<T> =
     | { status: "resolved"; data: T }
     | { status: "error"; error: unknown };
 
+export type SuspenseView = ElurTemplate | ElurComponent | ComponentInvocation<any>;
+
 export interface SuspenseOptions {
-    fallback?: ElurTemplate;
-    errorFallback?: (err: unknown) => ElurTemplate;
+    fallback?: SuspenseView;
+    errorFallback?: (err: unknown) => SuspenseView;
     resetOnRefresh?: boolean;
     invalidate?: Signal<unknown>;
     cacheKey?: string;
@@ -20,7 +29,19 @@ export interface SuspenseOptions {
 
 // --- Default fallbacks ---
 
+let _spinnerStylesInjected = false;
+function _ensureSpinnerStyles(): void {
+    if (_spinnerStylesInjected || typeof document === "undefined") return;
+    _spinnerStylesInjected = true;
+    if (document.getElementById("elur-suspense-styles")) return;
+    const style = document.createElement("style");
+    style.id = "elur-suspense-styles";
+    style.textContent = "@keyframes elur-spin{to{transform:rotate(360deg)}}";
+    document.head?.appendChild(style);
+}
+
 function defaultLoadingFallback(): ElurTemplate {
+    _ensureSpinnerStyles();
     return html`
         <span style="color:#52525b;font-size:13px;display:inline-flex;align-items:center;gap:6px">
             <span class="elur-spinner" style="
@@ -30,7 +51,6 @@ function defaultLoadingFallback(): ElurTemplate {
             "></span>
             Loading…
         </span>
-        <style>@keyframes elur-spin{to{transform:rotate(360deg)}}</style>
     `;
 }
 
@@ -61,7 +81,7 @@ function _startSuspenseGC(): void {
     _suspenseGcTimer = setInterval(() => {
         const now = Date.now();
         for (const [key, entry] of _suspenseCache) {
-            if (entry.subscribers <= 0 && now - entry.fetchedAt > _suspenseCacheTime) {
+            if (entry.subscribers <= 0 && (entry.fetchedAt === 0 || now - entry.fetchedAt > _suspenseCacheTime)) {
                 _suspenseCache.delete(key);
             }
         }
@@ -70,6 +90,28 @@ function _startSuspenseGC(): void {
             _suspenseGcTimer = null;
         }
     }, 60_000);
+    // Allow Node/SSR processes to exit cleanly without waiting for the GC timer.
+    (_suspenseGcTimer as unknown as { unref?: () => void })?.unref?.();
+}
+
+/** Invalidate a single suspense cache key, or clear the entire suspense cache when omitted. */
+export function invalidateSuspenseCache(key?: string): void {
+    if (key === undefined) {
+        _suspenseCache.clear();
+        if (_suspenseGcTimer !== null) {
+            clearInterval(_suspenseGcTimer);
+            _suspenseGcTimer = null;
+        }
+        return;
+    }
+    _suspenseCache.delete(key);
+}
+
+/** Configure global suspense cache retention time (milliseconds). */
+export function configureSuspenseCache(options: { cacheTime?: number }): void {
+    if (typeof options.cacheTime === "number" && options.cacheTime >= 0) {
+        _suspenseCacheTime = options.cacheTime;
+    }
 }
 
 function _getSuspenseCacheEntry<T>(key: string): SuspenseCacheEntry<T> | undefined {
@@ -99,7 +141,10 @@ function _subscribeSuspenseCache(key: string): void {
 
 function _unsubscribeSuspenseCache(key: string): void {
     const entry = _suspenseCache.get(key);
-    if (entry) entry.subscribers = Math.max(0, entry.subscribers - 1);
+    if (entry) {
+        entry.subscribers = Math.max(0, entry.subscribers - 1);
+        if (entry.subscribers === 0) _startSuspenseGC();
+    }
 }
 
 function _isSuspenseCacheFresh(key: string, staleTime: number): boolean {
@@ -115,13 +160,13 @@ function _isSuspenseCacheFresh(key: string, staleTime: number): boolean {
  *
  * ```ts
  * const refresh = signal(0);
- * suspend(() => fetchData(), render, { invalidate: refresh });
+ * suspend(({ signal }) => fetchData(signal), render, { invalidate: refresh });
  * refresh.update(n => n + 1);
  * ```
  */
 export function suspend<T>(
-    asyncFn: () => Promise<T>,
-    renderFn: (data: T) => ElurTemplate | ElurComponent,
+    asyncFn: (ctx?: { signal: AbortSignal }) => Promise<T>,
+    renderFn: (data: T) => SuspenseView,
     options: SuspenseOptions = {}
 ): ElurComponent {
     const {
@@ -139,6 +184,28 @@ export function suspend<T>(
     class SuspendComponent extends ElurComponent {
         private _state: Signal<AsyncState<T>>;
         private _disposeWatcher: (() => void) | undefined;
+        private _reqId = 0;
+        private _abortController: AbortController | null = null;
+        private _unmounted = false;
+
+        readonly [ELUR_RENDER_PROTOCOL]: ElurRenderProtocol = {
+            renderServer: async (ctx: ServerRenderProtocolContext): Promise<string> => {
+                const cached = cacheKey ? _getSuspenseCacheEntry<T>(cacheKey) : undefined;
+                if (cached && cached.data !== undefined && _isSuspenseCacheFresh(cacheKey!, staleTime)) {
+                    const inner = await ctx.render(renderFn(cached.data));
+                    return `<div class="elur-suspense" style="display:contents">${inner}</div>`;
+                }
+                try {
+                    const data = await asyncFn(ctx.signal ? { signal: ctx.signal } : undefined);
+                    if (cacheKey) _setSuspenseCacheEntry(cacheKey, data);
+                    const inner = await ctx.render(renderFn(data));
+                    return `<div class="elur-suspense" style="display:contents">${inner}</div>`;
+                } catch (err) {
+                    const inner = await ctx.render(resolvedErrorFallback(err));
+                    return `<div class="elur-suspense" style="display:contents">${inner}</div>`;
+                }
+            },
+        };
 
         constructor() {
             super();
@@ -152,6 +219,7 @@ export function suspend<T>(
         }
 
         onMount(): (() => void) | void {
+            this._unmounted = false;
             if (cacheKey) _subscribeSuspenseCache(cacheKey);
 
             const cached = cacheKey ? _getSuspenseCacheEntry<T>(cacheKey) : undefined;
@@ -175,6 +243,10 @@ export function suspend<T>(
             }
 
             return () => {
+                this._unmounted = true;
+                this._reqId++;
+                this._abortController?.abort();
+                this._abortController = null;
                 this._disposeWatcher?.();
                 if (cacheKey) _unsubscribeSuspenseCache(cacheKey);
             };
@@ -188,12 +260,28 @@ export function suspend<T>(
         }
 
         private _fetch(): void {
-            asyncFn().then(
+            this._abortController?.abort();
+            const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+            this._abortController = ac;
+            const reqId = ++this._reqId;
+
+            let promise: Promise<T>;
+            try {
+                promise = Promise.resolve(asyncFn(ac ? { signal: ac.signal } : undefined));
+            } catch (err) {
+                promise = Promise.reject(err);
+            }
+
+            promise.then(
                 (data) => {
+                    if (this._unmounted || reqId !== this._reqId) return;
                     if (cacheKey) _setSuspenseCacheEntry(cacheKey, data);
                     this._state.value = { status: "resolved", data };
                 },
-                (err) => { this._state.value = { status: "error", error: err }; }
+                (err) => {
+                    if (this._unmounted || reqId !== this._reqId) return;
+                    this._state.value = { status: "error", error: err };
+                },
             );
         }
 
@@ -212,39 +300,67 @@ export function suspend<T>(
 
 // --- lazy() ---
 
+export type LazyComponentExport =
+    | (new () => ElurComponent)
+    | ((props?: Record<string, unknown>) => SuspenseView);
+
 export interface LazyOptions {
     /** Component selector when the module uses a named export. Defaults to `mod.default`. */
-    selector?: (mod: Record<string, unknown>) => new () => ElurComponent;
+    selector?: (mod: Record<string, unknown>) => LazyComponentExport;
     /** Template shown while the component is loading. */
-    fallback?: ElurTemplate;
+    fallback?: SuspenseView;
+}
+
+function instantiateLazy(Comp: LazyComponentExport): SuspenseView {
+    if (typeof Comp === "function" && Comp.prototype instanceof ElurComponent) {
+        return new (Comp as new () => ElurComponent)();
+    }
+    if (typeof Comp === "function") {
+        return (Comp as (props?: Record<string, unknown>) => SuspenseView)({});
+    }
+    return Comp as unknown as SuspenseView;
 }
 
 /**
  * Wraps a dynamic import for lazy-loading route components.
- * The module is loaded once and cached. Supports both default and named exports.
+ * The module is loaded once and cached. Supports class components (`ElurComponent`),
+ * functional components (`defineComponent`), and factory functions, with default or named exports.
  */
 export function lazy(
     importFn: () => Promise<Record<string, unknown>>,
     options?: ElurTemplate | LazyOptions
-): () => ElurComponent {
+): () => SuspenseView {
     const opts: LazyOptions =
         options === undefined || isElurTemplate(options as object)
             ? { fallback: options as ElurTemplate | undefined }
             : (options as LazyOptions);
 
-    const selector = opts.selector ?? ((mod) => mod.default as new () => ElurComponent);
-    let Cached: (new () => ElurComponent) | null = null;
+    const selector = opts.selector ?? ((mod) => mod.default as LazyComponentExport);
+    let Cached: LazyComponentExport | null = null;
+    let inflight: Promise<LazyComponentExport> | null = null;
 
-    return (): ElurComponent => {
-        if (Cached) return new Cached();
+    return (): SuspenseView => {
+        if (Cached) return instantiateLazy(Cached);
 
         return suspend(
             async () => {
-                const mod = await importFn();
-                Cached = selector(mod);
-                return Cached;
+                if (Cached) return Cached;
+                if (!inflight) {
+                    inflight = importFn().then(
+                        (mod) => {
+                            Cached = selector(mod);
+                            inflight = null;
+                            return Cached;
+                        },
+                        (err) => {
+                            inflight = null;
+                            throw err;
+                        },
+                    );
+                }
+                return inflight;
             },
-            (Comp) => new Comp(),
+            (Comp) => instantiateLazy(Comp),
             { fallback: opts.fallback }
         );
     };

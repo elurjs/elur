@@ -1,6 +1,6 @@
 import { defineConfig, type Plugin } from "vite";
-import { resolve, dirname } from "path";
-import { copyFile, mkdir, readFile } from "fs/promises";
+import { resolve, dirname, relative } from "path";
+import { mkdir, writeFile } from "fs/promises";
 import { fileURLToPath } from "node:url";
 
 const configDir = dirname(fileURLToPath(import.meta.url));
@@ -9,9 +9,10 @@ const configDir = dirname(fileURLToPath(import.meta.url));
 // With `preserveModules`, modules that are ALSO entry points are only emitted
 // under their entry key name (e.g. `signals.js`), not under their module path
 // (e.g. `elur/reactivity.js`). The tsc declarations import internal modules by
-// their source path, so arethetypeswrong would fail to resolve the runtime.
-// This plugin copies each entry file to its module path so the runtime layout
-// matches the declarations exactly.
+// their source path, so arethetypeswrong requires a runtime file at each
+// declaration path. Instead of duplicating entire minified bundles (which also
+// breaks relative imports inside the copies), this plugin emits thin, valid
+// re-export stubs pointing to the canonical root entry file.
 const ENTRY_TO_MODULE_PATH: Record<string, string> = {
     "elur": "index",
     "signals": "elur/reactivity",
@@ -29,36 +30,21 @@ const ENTRY_TO_MODULE_PATH: Record<string, string> = {
     "devtools": "elur/devtools",
 };
 
-function preserveModuleCopies(outDir: string): Plugin {
+function preserveModuleStubs(outDir: string): Plugin {
     return {
-        name: "elur-preserve-module-copies",
+        name: "elur-preserve-module-stubs",
         async closeBundle() {
             for (const [entry, modulePath] of Object.entries(ENTRY_TO_MODULE_PATH)) {
-                // Copy .js and .cjs always; copy .map only if the entry
-                // actually has a sourceMappingURL (Rollup doesn't emit .map
-                // for pure re-export entries with preserveModules).
                 for (const ext of ["js", "cjs"]) {
-                    const src = resolve(outDir, `${entry}.${ext}`);
+                    const target = resolve(outDir, `${entry}.${ext}`);
                     const dest = resolve(outDir, `${modulePath}.${ext}`);
                     await mkdir(dirname(dest), { recursive: true });
-                    await copyFile(src, dest);
-
-                    // Check if this file references a source map.
-                    const content = await readFile(src, "utf8");
-                    const mapMatch = content.match(/\/\/# sourceMappingURL=(.+)$/);
-                    if (mapMatch) {
-                        const mapExt = `${ext}.map`;
-                        const mapSrc = resolve(outDir, `${entry}.${mapExt}`);
-                        const mapDest = resolve(outDir, `${modulePath}.${mapExt}`);
-                        try {
-                            await copyFile(mapSrc, mapDest);
-                        } catch (err) {
-                            throw new Error(
-                                `[elur] preserveModuleCopies: ${entry}.${ext} references ` +
-                                `source map but ${mapSrc} is missing: ${(err as Error).message}`,
-                            );
-                        }
-                    }
+                    let rel = relative(dirname(dest), target).replace(/\\/g, "/");
+                    if (!rel.startsWith(".")) rel = `./${rel}`;
+                    const stub = ext === "js"
+                        ? `export * from "${rel}";\n`
+                        : `"use strict";\nmodule.exports = require("${rel}");\n`;
+                    await writeFile(dest, stub, "utf8");
                 }
             }
         },
@@ -78,7 +64,7 @@ export default defineConfig({
     // Do not copy the public/ folder into the library output
     publicDir: false,
 
-    plugins: [preserveModuleCopies(resolve(configDir, "dist/lib"))],
+    plugins: [preserveModuleStubs(resolve(configDir, "dist/lib"))],
 
     build: {
         outDir: "dist/lib",

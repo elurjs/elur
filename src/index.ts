@@ -7,6 +7,7 @@ export {
     // Reactivity
     Signal,
     signal,
+    constSignal,
     effect,
     computed,
     batch,
@@ -17,10 +18,13 @@ export {
     getOwner,
     runWithOwner,
     onCleanup,
+    ReactiveCycleError,
     // Templates
     html,
+    svg,
     repeat,
     repeatLive,
+    liveList,
     raw,
     ref,
     showWhen,
@@ -58,6 +62,8 @@ export {
     // Async / Lazy
     suspend,
     lazy,
+    invalidateSuspenseCache,
+    configureSuspenseCache,
     // Dependency Injection
     provide,
     inject,
@@ -84,6 +90,7 @@ export type {
     WatchOptions,
     OwnerLike,
     // Components
+    ComponentController,
     ComponentDefinition,
     ComponentInvocation,
     ComponentInstance,
@@ -106,11 +113,13 @@ export type {
     MountOptions,
     KeyedList,
     LiveKeyedList,
+    DeltaList,
     ElurRef,
     PortalOutlet,
     ErrorFallback,
     TransitionOptions,
     TransitionContent,
+    RenderableContent,
     // Store
     Store,
     StoreSignals,
@@ -120,7 +129,9 @@ export type {
     NamedRouteLocation,
     RouteLocation,
     RouteRecord,
+    RouteView,
     RouterOptions,
+    LinkOptions,
     NavigationGuard,
     NavigationGuardResult,
     AfterEachHook,
@@ -134,6 +145,9 @@ export type {
     NavigateOptions,
     // Async
     SuspenseOptions,
+    SuspenseView,
+    LazyOptions,
+    LazyComponentExport,
     // Dependency Injection
     InjectionKey,
     // Forms

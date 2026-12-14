@@ -1,8 +1,8 @@
-import { effect, Signal, _bindSignal } from "../reactivity.js";
+import { _renderEffect, Signal, _bindSignal } from "../reactivity.js";
 import type { ElurRef, TemplateBindingContext } from "./types.js";
 import { isDerivedBinding } from "./types.js";
 import { activateNodeBinding } from "./node-binding.js";
-import { queueDOMWrite } from "./dom-write.js";
+import { queueDomWrite, cancelDomWrite } from "./dom-write.js";
 import { isUrlAttrName, isExecutableAttrName, sanitizeUrl } from "./sanitize.js";
 
 // =============================================================================
@@ -29,10 +29,32 @@ export type BindingContext = TemplateBindingContext;
  * value based on the preceding template string.
  */
 export function detectContext(prevString: string): BindingContext {
-    const lastClose = prevString.lastIndexOf(">");
-    const lastOpen = prevString.lastIndexOf("<");
+    // Quote-aware scanner: ignores `>` inside quoted attribute values and
+    // stray `<` in text content (e.g. `1 < 2`).
+    let inTag = false;
+    let quote = "";
+    let lastOpen = -1;
 
-    if (lastOpen <= lastClose) {
+    for (let i = 0; i < prevString.length; i++) {
+        const ch = prevString[i];
+        if (!inTag) {
+            if (ch === "<") {
+                const next = prevString[i + 1];
+                if (next && ((next >= "a" && next <= "z") || (next >= "A" && next <= "Z") || next === "!" || next === "/")) {
+                    inTag = true;
+                    lastOpen = i;
+                }
+            }
+        } else if (quote) {
+            if (ch === quote) quote = "";
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (ch === ">") {
+            inTag = false;
+        }
+    }
+
+    if (!inTag || lastOpen === -1) {
         return { type: "node" };
     }
 
@@ -43,11 +65,7 @@ export function detectContext(prevString: string): BindingContext {
         return { type: "node" };
     }
 
-    const hadOpenQuote =
-        tagContent.endsWith('"') ||
-        tagContent.endsWith("'") ||
-        tagContent[tagContent.length - 1] === '"' ||
-        tagContent[tagContent.length - 1] === "'";
+    const hadOpenQuote = tagContent.endsWith('"') || tagContent.endsWith("'");
 
     let startIdx = eqIdx - 1;
     while (startIdx >= 0 && /\S/.test(tagContent[startIdx])) {
@@ -73,8 +91,8 @@ export function detectContext(prevString: string): BindingContext {
         hadOpenQuote,
         // Precomputed once per template (compile time). Read as a cheap boolean
         // in the render/update hot path.
-        url: isUrlAttrName(fullAttr),
-        executable: isExecutableAttrName(fullAttr),
+        url: !fullAttr.startsWith(".") && isUrlAttrName(fullAttr),
+        executable: !fullAttr.startsWith(".") && isExecutableAttrName(fullAttr),
     };
 }
 
@@ -105,6 +123,30 @@ const DELEGABLE_EVENTS = new Set([
 ]);
 const _delegatedRegistry = new Set<string>();
 
+/**
+ * Checks `.self` and keyboard modifiers BEFORE applying `.prevent`/`.stop`
+ * so non-matching keys or child clicks are not blocked. Shared by delegated
+ * and direct listeners (mount + hydration).
+ */
+export function applyEventModifiers(
+    e: Event,
+    mods: readonly string[],
+    currentEl: Node,
+): boolean {
+    if (mods.includes("self") && e.target !== currentEl) return false;
+    if ("key" in e) {
+        const ke = e as KeyboardEvent;
+        for (const mod of mods) {
+            const mapped = KEY_MAP[mod];
+            if (mapped !== undefined && ke.key !== mapped) return false;
+            if (!mapped && mod.length === 1 && ke.key.toLowerCase() !== mod) return false;
+        }
+    }
+    if (mods.includes("prevent")) e.preventDefault();
+    if (mods.includes("stop")) e.stopPropagation();
+    return true;
+}
+
 function _globalEventHandlerCore(e: Event, propName: string, modsName: string): void {
     let target = e.target as Node | null;
 
@@ -119,26 +161,9 @@ function _globalEventHandlerCore(e: Event, propName: string, modsName: string): 
         const handler = (target as any)[propName] as EventListener | undefined;
         if (handler) {
             const mods = (target as any)[modsName] as string[] | undefined;
-            if (mods) {
-                if (mods.includes("prevent")) e.preventDefault();
-                if (mods.includes("stop")) e.stopPropagation();
-                if (mods.includes("self") && e.target !== target) {
-                    target = target.parentNode;
-                    continue;
-                }
-                if ("key" in e) {
-                    const ke = e as KeyboardEvent;
-                    let keyMatch = true;
-                    for (const mod of mods) {
-                        const mapped = KEY_MAP[mod];
-                        if (mapped !== undefined && ke.key !== mapped) { keyMatch = false; break; }
-                        if (!mapped && mod.length === 1 && ke.key.toLowerCase() !== mod) { keyMatch = false; break; }
-                    }
-                    if (!keyMatch) {
-                        target = target.parentNode;
-                        continue;
-                    }
-                }
+            if (mods && !applyEventModifiers(e, mods, target)) {
+                target = target.parentNode;
+                continue;
             }
             handler(e);
             if (stopped) break;
@@ -267,9 +292,10 @@ export function applyElementProps(element: Element, value: unknown): () => void 
             }
             // Paridad con el path normal de atributos: el valor de un objeto
             // props puede arrastrar datos no-confiables — URL attrs van por
-            // sanitizeUrl; srcdoc y nombres inválidos se bloquean (innerHTML
-            // nunca se asigna — setAttribute de un nombre así es inerte).
-            if (name === "srcdoc" || /[\s"'/>=]/.test(name)) {
+            // sanitizeUrl; srcdoc (case-insensitive), on* no-función y nombres
+            // inválidos se bloquean (innerHTML nunca se asigna — setAttribute
+            // de un nombre así es inerte).
+            if (isExecutableAttrName(name) || /[\s"'/>=]/.test(name)) {
                 console.warn(`[elur] props= skipped unsafe attribute name "${name}".`);
                 continue;
             }
@@ -283,15 +309,26 @@ export function applyElementProps(element: Element, value: unknown): () => void 
 
     if (typeof value === "function") {
         let queued = false;
+        let disposed = false;
         let pending: unknown;
         let isFirstRun = true;
-        const dispose = effect(() => {
+        const writeId = {};
+        const dispose = _renderEffect(() => {
             pending = (value as () => unknown)();
-            const update = () => { queued = false; applyProps(pending); };
+            const update = () => {
+                if (disposed) return;
+                queued = false;
+                applyProps(pending);
+            };
             if (isFirstRun) { isFirstRun = false; update(); }
-            else if (!queued) { queued = true; queueDOMWrite(update); }
+            else if (!queued) { queued = true; queueDomWrite(writeId, "attr", update); }
         });
-        return () => { dispose(); clearApplied(); };
+        return () => {
+            disposed = true;
+            cancelDomWrite(writeId);
+            dispose();
+            clearApplied();
+        };
     }
     applyProps(value);
     return clearApplied;
@@ -379,15 +416,20 @@ export function _activateBindingsWithNodes(
             if (canDelegate) {
                 disposes.push(activateDelegatedEvent(el as Element, eventName, mods, rawHandler));
             } else {
+                const hasOnce = mods.includes("once");
+                const hasFilterMod = mods.some(
+                    (m) => m !== "once" && m !== "capture" && m !== "passive" && m !== "prevent" && m !== "stop",
+                );
                 const listenerOpts: AddEventListenerOptions = {
-                    once: mods.includes("once"),
+                    once: hasOnce && !hasFilterMod,
                     capture: mods.includes("capture"),
                     passive: mods.includes("passive")
                 };
                 const handler = (e: Event) => {
-                    if (mods.includes("prevent")) e.preventDefault();
-                    if (mods.includes("stop")) e.stopPropagation();
-                    if (mods.includes("self") && e.target !== e.currentTarget) return;
+                    if (mods.length > 0 && !applyEventModifiers(e, mods, el)) return;
+                    if (hasOnce && hasFilterMod) {
+                        el.removeEventListener(eventName, handler, listenerOpts);
+                    }
                     rawHandler(e);
                 };
                 el.addEventListener(eventName, handler, listenerOpts);
@@ -407,6 +449,34 @@ export function _activateBindingsWithNodes(
                 continue;
             }
 
+            // `.prop=` — direct DOM property binding (e.g. `.indeterminate`, Web Components).
+            if (attrName.startsWith(".")) {
+                const propName = attrName.slice(1);
+                if (value instanceof Signal) {
+                    disposes.push(_bindSignal(value, (v) => { (element as any)[propName] = v; }));
+                } else if (typeof value === "function") {
+                    let queued = false;
+                    let disposed = false;
+                    let pendingValue: unknown;
+                    let isFirstRun = true;
+                    const writeId = {};
+                    const dispose = _renderEffect(() => {
+                        pendingValue = (value as () => unknown)();
+                        const update = () => {
+                            if (disposed) return;
+                            queued = false;
+                            (element as any)[propName] = pendingValue;
+                        };
+                        if (isFirstRun) { isFirstRun = false; update(); }
+                        else if (!queued) { queued = true; queueDomWrite(writeId, "prop", update); }
+                    });
+                    disposes.push(() => { disposed = true; cancelDomWrite(writeId); dispose(); });
+                } else {
+                    (element as any)[propName] = value;
+                }
+                continue;
+            }
+
             // `props=` — objeto de propiedades de elemento (partes de máquinas
             // de estado, spreads): ver `applyElementProps`. Con valor función
             // se re-aplica en un effect limpiando lo anterior.
@@ -421,12 +491,15 @@ export function _activateBindingsWithNodes(
 
                 if (typeof value === "function") {
                     let queued = false;
+                    let disposed = false;
                     let pendingVisible = false;
                     let isFirstRun = true;
+                    const writeId = {};
 
-                    const dispose = effect(() => {
+                    const dispose = _renderEffect(() => {
                         pendingVisible = Boolean((value as () => unknown)());
                         const update = () => {
+                            if (disposed) return;
                             queued = false;
                             const shouldShow = attrName === "show" ? pendingVisible : !pendingVisible;
                             if (originalDisplay === null) {
@@ -440,10 +513,10 @@ export function _activateBindingsWithNodes(
                             update();
                         } else if (!queued) {
                             queued = true;
-                            queueDOMWrite(update);
+                            queueDomWrite(writeId, "style", update);
                         }
                     });
-                    disposes.push(dispose);
+                    disposes.push(() => { disposed = true; cancelDomWrite(writeId); dispose(); });
                 } else {
                     const shouldShow = attrName === "show" ? Boolean(value) : !Boolean(value);
                     if (!shouldShow) htmlEl.style.display = "none";
@@ -483,12 +556,15 @@ export function _activateBindingsWithNodes(
 
             if (typeof value === "function") {
                 let queued = false;
+                let disposed = false;
                 let pendingValue: unknown;
                 let isFirstRun = true;
+                const writeId = {};
 
-                const dispose = effect(() => {
+                const dispose = _renderEffect(() => {
                     pendingValue = (value as () => unknown)();
                     const update = () => {
+                        if (disposed) return;
                         queued = false;
                         const v = pendingValue;
                         if (isDomProp) {
@@ -506,10 +582,10 @@ export function _activateBindingsWithNodes(
                         update();
                     } else if (!queued) {
                         queued = true;
-                        queueDOMWrite(update);
+                        queueDomWrite(writeId, "attr", update);
                     }
                 });
-                disposes.push(dispose);
+                disposes.push(() => { disposed = true; cancelDomWrite(writeId); dispose(); });
             } else {
                 if (isDomProp) {
                     (element as any)[attrName] = value ?? "";

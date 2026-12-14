@@ -80,8 +80,11 @@ export function mount(
     if (isElurComponent(component) || isComponentInvocation(component)) {
         const el = _resolveContainer(container);
         const inst = new ComponentInstance(component);
+        const isClass = isElurComponent(component);
 
-        _debugComponentMountStart(component as ElurComponent);
+        // Functional components emit debug hooks inside ComponentInstance.mount/unmount;
+        // class components emit them at the mount boundary to avoid duplicate events.
+        if (isClass) _debugComponentMountStart(component);
         try {
             inst.mount(el, null, {
                 provides: options?.router
@@ -89,7 +92,7 @@ export function mount(
                     : undefined,
             });
         } finally {
-            _debugComponentMountEnd(component as ElurComponent);
+            if (isClass) _debugComponentMountEnd(component);
         }
         if (options?.router) _debugRegisterRouter(options.router);
 
@@ -97,7 +100,7 @@ export function mount(
             unmount() {
                 inst.unmount();
                 if (options?.router) _debugUnregisterRouter(options.router);
-                _debugComponentUnmount(component as ElurComponent);
+                if (isClass) _debugComponentUnmount(component);
             },
         };
     }

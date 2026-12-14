@@ -1,6 +1,7 @@
-import { signal } from "./reactivity.js";
+import { signal, computed, batch } from "./reactivity.js";
 import type { Signal } from "./reactivity.js";
 import { ElurComponent } from "./lifecycle.js";
+import type { ComponentInvocation } from "./component-kernel.js";
 import type { ElurTemplate } from "./template/index.js";
 import { html } from "./template/index.js";
 import { inject } from "./context.js";
@@ -34,6 +35,8 @@ export type NavigationGuard = (
     from: string,
 ) => NavigationGuardResult | Promise<NavigationGuardResult>;
 
+export type RouteView = ElurTemplate | ElurComponent | ComponentInvocation<any>;
+
 export interface RouteRecord {
     /** Optional unique name to enable named navigation. */
     name?: string;
@@ -46,12 +49,12 @@ export interface RouteRecord {
      * (Ionic's IonRouterOutlet, future others), the outlet owns component
      * mounting and the core never invokes this. In that case, omit it.
      */
-    component?: () => ElurTemplate | ElurComponent;
+    component?: () => RouteView;
     /** Optional arbitrary metadata for guards, layouts, and auth checks. */
     meta?: Record<string, unknown>;
     /** Child routes. Paths are joined with the parent. */
     children?: RouteRecord[];
-    /** Route-level guard. Runs only when entering this specific route. */
+    /** Route-level guard. Runs when entering this route or any of its nested children. */
     beforeEnter?: NavigationGuard;
 }
 
@@ -80,12 +83,14 @@ export type ScrollBehavior = (
     savedPosition: ScrollPosition | null,
 ) => ScrollPosition | false | void;
 
-export type RouterMode = "history" | "hash";
+export type RouterMode = "history" | "hash" | "memory";
 
 export interface ResolvedRoute {
     matched: boolean;
     params: Record<string, string>;
     route: RouteRecord | undefined;
+    /** Merged metadata from ancestor routes and the matched route. */
+    meta?: Record<string, unknown>;
 }
 
 // -----------------------------------------------------------------------------
@@ -110,7 +115,11 @@ export interface NavigateOptions {
 export interface RouterOptions {
     base?: string;
     mode?: RouterMode;
+    /** Initial URL path (e.g. `"/dashboard?tab=1"`) used in `"memory"` mode / SSR. */
+    initialPath?: string;
     scrollBehavior?: ScrollBehavior;
+    /** Optional error handler invoked when a navigation guard throws or rejects. */
+    onError?: (error: unknown, to: string, from: string) => void;
 }
 
 export interface Router {
@@ -130,6 +139,8 @@ export interface Router {
     readonly routes: RouteRecord[];
     beforeEach(guard: NavigationGuard): () => void;
     afterEach(hook: AfterEachHook): () => void;
+    /** Removes browser event listeners and releases this router instance. */
+    dispose(): void;
 }
 
 // RouterKey and the mounted-router debug registry live in router-registry.ts
@@ -149,10 +160,12 @@ type Segment =
 interface FlatRoute {
     fullPath: string;
     segments: Segment[];
-    chain: Array<(() => ElurTemplate | ElurComponent) | undefined>;
+    chain: Array<(() => RouteView) | undefined>;
     name?: string;
     meta?: Record<string, unknown>;
     beforeEnter?: NavigationGuard;
+    /** Inherited parent `beforeEnter` guards followed by this route's own `beforeEnter`. */
+    beforeEnterChain: NavigationGuard[];
     record: RouteRecord;
 }
 
@@ -161,6 +174,7 @@ interface RouterInternal extends Router {
     _guards: NavigationGuard[];
     _base: string;
     _mode: RouterMode;
+    _resolveHref(location: RouteLocation): { appPath: string; href: string };
 }
 
 let _currentRouter: RouterInternal | null = null;
@@ -192,6 +206,7 @@ export function _hasActiveRouter(): boolean {
 // =============================================================================
 
 function getCurrentScrollPosition(): ScrollPosition {
+    if (typeof window === "undefined") return { left: 0, top: 0 };
     return {
         left: window.scrollX ?? window.pageXOffset ?? 0,
         top: window.scrollY ?? window.pageYOffset ?? 0,
@@ -269,24 +284,33 @@ function joinPaths(parent: string, child: string): string {
 function flattenRoutes(
     routes: RouteRecord[],
     parentPath = "",
-    parentChain: Array<(() => ElurTemplate | ElurComponent) | undefined> = [],
+    parentChain: Array<(() => RouteView) | undefined> = [],
+    parentGuards: NavigationGuard[] = [],
+    parentMeta?: Record<string, unknown>,
 ): FlatRoute[] {
     const result: FlatRoute[] = [];
     for (const route of routes) {
         const fullPath = joinPaths(parentPath, route.path);
         const chain = [...parentChain, route.component];
+        const beforeEnterChain = route.beforeEnter
+            ? [...parentGuards, route.beforeEnter]
+            : parentGuards;
+        const meta = parentMeta || route.meta
+            ? { ...(parentMeta ?? {}), ...(route.meta ?? {}) }
+            : undefined;
         const segments = parseSegments(fullPath);
         result.push({
             fullPath,
             segments,
             chain,
             name: route.name,
-            meta: route.meta,
+            meta,
             beforeEnter: route.beforeEnter,
+            beforeEnterChain,
             record: route,
         });
         if (route.children?.length) {
-            result.push(...flattenRoutes(route.children, fullPath, chain));
+            result.push(...flattenRoutes(route.children, fullPath, chain, beforeEnterChain, meta));
         }
     }
     return result;
@@ -398,10 +422,13 @@ function normalizeGuardResult(
 // =============================================================================
 
 export function createRouter(routes: RouteRecord[], options?: RouterOptions): Router {
+    const _hasBrowser = typeof window !== "undefined" && typeof history !== "undefined";
     const _base = options?.base != null ? normalizeBase(options.base) : detectBase();
-    const _mode: RouterMode = options?.mode ?? "history";
-    const _isHashMode = _mode === "hash";
+    const _mode: RouterMode = options?.mode ?? (_hasBrowser ? "history" : "memory");
+    const _isMemoryMode = _mode === "memory" || !_hasBrowser;
+    const _isHashMode = !_isMemoryMode && _mode === "hash";
     const _scrollBehavior = options?.scrollBehavior;
+    const _onError = options?.onError;
     const _hashScrollPositions = new Map<string, ScrollPosition>();
     let _ignoreNextHashChange = false;
 
@@ -437,6 +464,13 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
     }
 
     function readLocation(): { pathname: string; search: string } {
+        if (_isMemoryMode) {
+            const raw = options?.initialPath ?? "/";
+            const qIdx = raw.indexOf("?");
+            const pathname = stripBase(qIdx === -1 ? raw : raw.slice(0, qIdx));
+            const search = qIdx === -1 ? "" : raw.slice(qIdx);
+            return { pathname, search };
+        }
         if (_isHashMode) return readHashLocation();
         return {
             pathname: stripBase(window.location.pathname || "/"),
@@ -476,7 +510,10 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
     const params = signal<Record<string, string>>(initialMatch?.params ?? {});
     const query = signal<Record<string, string>>(initialQuery);
 
-    let _currentPosition = readPositionFromState(history.state) ?? 0;
+    const _memoryStack: Array<{ pathname: string; query: Record<string, string> }> = [
+        { pathname: initialPath, query: { ...initialQuery } },
+    ];
+    let _currentPosition = _isMemoryMode ? 0 : (readPositionFromState(history.state) ?? 0);
 
     const intent = signal<NavigationIntent>({
         action: "initial",
@@ -485,7 +522,9 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
 
     const canGoBack = signal<boolean>(_currentPosition > 0);
 
-    if (_isHashMode) {
+    if (_isMemoryMode) {
+        // No browser history side effects in memory/SSR mode
+    } else if (_isHashMode) {
         _hashScrollPositions.set(routeKey(initialPath, initialQuery), getCurrentScrollPosition());
     } else {
         history.replaceState(
@@ -499,10 +538,12 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
     // -------------------------------------------------------------------------
 
     function _scrollTo(pos: ScrollPosition): void {
+        if (_isMemoryMode || typeof window === "undefined") return;
         window.scrollTo(pos.left, pos.top);
     }
 
     function _applyScroll(to: string, from: string, savedPosition: ScrollPosition | null): void {
+        if (_isMemoryMode) return;
         if (_scrollBehavior) {
             const result = _scrollBehavior(to, from, savedPosition);
             if (!result) return;
@@ -513,6 +554,7 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
     }
 
     function _saveCurrentEntryScroll(pathname: string, stringQuery: Record<string, string>): void {
+        if (_isMemoryMode) return;
         const pos = getCurrentScrollPosition();
         if (_isHashMode) {
             _hashScrollPositions.set(routeKey(pathname, stringQuery), pos);
@@ -535,16 +577,23 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
     function _runGuards(
         to: string,
         from: string,
-        routeGuard: NavigationGuard | undefined,
+        routeGuards: readonly NavigationGuard[] | undefined,
         onCommit: () => void,
         onCancel?: () => void,
     ): void {
         const guards: NavigationGuard[] = [..._guards];
-        if (routeGuard) guards.push(routeGuard);
+        if (routeGuards && routeGuards.length > 0) guards.push(...routeGuards);
 
         const gen = ++_navGeneration;
 
         if (guards.length === 0) { onCommit(); return; }
+
+        const handleGuardError = (err: unknown): void => {
+            if (gen !== _navGeneration) return;
+            if (_onError) _onError(err, to, from);
+            else console.error("[Elur Router] Navigation guard error:", err);
+            onCancel?.();
+        };
 
         let idx = 0;
         function runNext(prev: NavigationGuardResult): void {
@@ -565,8 +614,17 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
                 return;
             }
             if (idx >= guards.length) { onCommit(); return; }
-            const result = guards[idx++](to, from);
-            if (result instanceof Promise) { result.then(runNext); return; }
+            let result: NavigationGuardResult | Promise<NavigationGuardResult>;
+            try {
+                result = guards[idx++](to, from);
+            } catch (err) {
+                handleGuardError(err);
+                return;
+            }
+            if (result instanceof Promise) {
+                result.then(runNext, handleGuardError);
+                return;
+            }
             runNext(result);
         }
         runNext(undefined);
@@ -629,7 +687,7 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
     //  Popstate / hashchange listener
     // -------------------------------------------------------------------------
 
-    if (_currentPopstateCleanup) {
+    if (!_isMemoryMode && _currentPopstateCleanup) {
         _currentPopstateCleanup();
         _currentPopstateCleanup = null;
     }
@@ -654,16 +712,18 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
         _runGuards(
             p,
             from,
-            m?.route.beforeEnter,
+            m?.route.beforeEnterChain,
             () => {
                 if (nextPosition != null) _currentPosition = nextPosition;
                 const animation = _pendingPopAnimation;
                 _pendingPopAnimation = undefined;
-                intent.value = { action: "pop", direction, animation };
-                params.value = m?.params ?? {};
-                query.value = newQuery;
-                current.value = p;
-                canGoBack.value = _currentPosition > 0;
+                batch(() => {
+                    intent.value = { action: "pop", direction, animation };
+                    params.value = m?.params ?? {};
+                    query.value = newQuery;
+                    current.value = p;
+                    canGoBack.value = _currentPosition > 0;
+                });
                 _applyScroll(p, from, savedPos);
                 for (const hook of _afterHooks) {
                     try { hook(p, from); } catch { /* ignore */ }
@@ -673,51 +733,57 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
         );
     };
 
-    if (_isHashMode) {
-        const onHashChange = () => {
-            if (_ignoreNextHashChange) {
-                _ignoreNextHashChange = false;
-                return;
-            }
-            const loc = readLocation();
-            const nextQuery = parseQuery(loc.search);
-            const savedPos = _hashScrollPositions.get(routeKey(loc.pathname, nextQuery)) ?? null;
-            handleBrowserNav(
-                loc.pathname,
-                nextQuery,
-                savedPos,
-                null,
-                (from, fromQuery) => {
-                    _ignoreNextHashChange = true;
-                    window.location.hash = buildUrl(from, fromQuery).slice(1);
-                    queueMicrotask(() => { _ignoreNextHashChange = false; });
-                },
-            );
-        };
-        window.addEventListener("hashchange", onHashChange);
-        _currentPopstateCleanup = () => window.removeEventListener("hashchange", onHashChange);
-    } else {
-        const onPopstate = (ev: PopStateEvent) => {
-            const loc = readLocation();
-            const nextQuery = parseQuery(loc.search);
-            const savedPos = readScrollPositionFromState(ev.state ?? history.state);
-            const nextPos = readPositionFromState(ev.state ?? history.state);
-            handleBrowserNav(
-                loc.pathname,
-                nextQuery,
-                savedPos,
-                nextPos,
-                (from, fromQuery) => {
-                    history.pushState(
-                        buildHistoryState({}, getCurrentScrollPosition(), _currentPosition),
-                        "",
-                        buildUrl(from, fromQuery),
-                    );
-                },
-            );
-        };
-        window.addEventListener("popstate", onPopstate);
-        _currentPopstateCleanup = () => window.removeEventListener("popstate", onPopstate);
+    let _ownListenerCleanup: (() => void) | null = null;
+
+    if (!_isMemoryMode) {
+        if (_isHashMode) {
+            const onHashChange = () => {
+                if (_ignoreNextHashChange) {
+                    _ignoreNextHashChange = false;
+                    return;
+                }
+                const loc = readLocation();
+                const nextQuery = parseQuery(loc.search);
+                const savedPos = _hashScrollPositions.get(routeKey(loc.pathname, nextQuery)) ?? null;
+                handleBrowserNav(
+                    loc.pathname,
+                    nextQuery,
+                    savedPos,
+                    null,
+                    (from, fromQuery) => {
+                        _ignoreNextHashChange = true;
+                        window.location.hash = buildUrl(from, fromQuery).slice(1);
+                        queueMicrotask(() => { _ignoreNextHashChange = false; });
+                    },
+                );
+            };
+            window.addEventListener("hashchange", onHashChange);
+            _ownListenerCleanup = () => window.removeEventListener("hashchange", onHashChange);
+            _currentPopstateCleanup = _ownListenerCleanup;
+        } else {
+            const onPopstate = (ev: PopStateEvent) => {
+                const loc = readLocation();
+                const nextQuery = parseQuery(loc.search);
+                const savedPos = readScrollPositionFromState(ev.state ?? history.state);
+                const nextPos = readPositionFromState(ev.state ?? history.state);
+                handleBrowserNav(
+                    loc.pathname,
+                    nextQuery,
+                    savedPos,
+                    nextPos,
+                    (from, fromQuery) => {
+                        history.pushState(
+                            buildHistoryState({}, getCurrentScrollPosition(), _currentPosition),
+                            "",
+                            buildUrl(from, fromQuery),
+                        );
+                    },
+                );
+            };
+            window.addEventListener("popstate", onPopstate);
+            _ownListenerCleanup = () => window.removeEventListener("popstate", onPopstate);
+            _currentPopstateCleanup = _ownListenerCleanup;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -733,34 +799,46 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
         nextIntent: NavigationIntent,
         useReplace: boolean,
     ): void {
-        if (!useReplace) {
+        if (_isMemoryMode) {
+            if (useReplace) {
+                _memoryStack[_currentPosition] = { pathname, query: { ...stringQuery } };
+            } else {
+                _memoryStack.splice(_currentPosition + 1);
+                _memoryStack.push({ pathname, query: { ...stringQuery } });
+                _currentPosition = _memoryStack.length - 1;
+            }
+        } else if (!useReplace) {
             _saveCurrentEntryScroll(from, fromQuery);
             _currentPosition += 1;
         }
 
-        intent.value = nextIntent;
-        params.value = m?.params ?? {};
-        query.value = stringQuery;
-        current.value = pathname;
-        canGoBack.value = _currentPosition > 0;
+        batch(() => {
+            intent.value = nextIntent;
+            params.value = m?.params ?? {};
+            query.value = stringQuery;
+            current.value = pathname;
+            canGoBack.value = _currentPosition > 0;
+        });
 
-        const url = buildUrl(pathname, stringQuery);
+        if (!_isMemoryMode) {
+            const url = buildUrl(pathname, stringQuery);
 
-        if (_isHashMode) {
-            _hashScrollPositions.set(routeKey(pathname, stringQuery), { left: 0, top: 0 });
-            if (useReplace) {
-                history.replaceState(history.state, "", url);
+            if (_isHashMode) {
+                _hashScrollPositions.set(routeKey(pathname, stringQuery), { left: 0, top: 0 });
+                if (useReplace) {
+                    history.replaceState(history.state, "", url);
+                } else {
+                    _ignoreNextHashChange = true;
+                    window.location.hash = url.slice(1);
+                    queueMicrotask(() => { _ignoreNextHashChange = false; });
+                }
             } else {
-                _ignoreNextHashChange = true;
-                window.location.hash = url.slice(1);
-                queueMicrotask(() => { _ignoreNextHashChange = false; });
-            }
-        } else {
-            const nextState = buildHistoryState({}, { left: 0, top: 0 }, _currentPosition);
-            if (useReplace) {
-                history.replaceState(nextState, "", url);
-            } else {
-                history.pushState(nextState, "", url);
+                const nextState = buildHistoryState({}, { left: 0, top: 0 }, _currentPosition);
+                if (useReplace) {
+                    history.replaceState(nextState, "", url);
+                } else {
+                    history.pushState(nextState, "", url);
+                }
             }
         }
 
@@ -792,7 +870,7 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
         _runGuards(
             pathname,
             from,
-            m?.route.beforeEnter,
+            m?.route.beforeEnterChain,
             () => _commit(pathname, stringQuery, from, fromQuery, m, nextIntent, false),
         );
     }
@@ -813,22 +891,34 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
         _runGuards(
             pathname,
             from,
-            m?.route.beforeEnter,
+            m?.route.beforeEnterChain,
             () => _commit(pathname, stringQuery, from, fromQuery, m, nextIntent, true),
         );
     }
 
+    function _goMemory(delta: number): void {
+        const targetPos = _currentPosition + delta;
+        if (targetPos < 0 || targetPos >= _memoryStack.length) return;
+        const entry = _memoryStack[targetPos];
+        handleBrowserNav(entry.pathname, { ...entry.query }, null, targetPos, () => {});
+    }
+
     function back(animation?: unknown): void {
         if (animation !== undefined) _pendingPopAnimation = animation;
+        if (_isMemoryMode) { _goMemory(-1); return; }
         history.back();
     }
 
     function forward(animation?: unknown): void {
         if (animation !== undefined) _pendingPopAnimation = animation;
+        if (_isMemoryMode) { _goMemory(1); return; }
         history.forward();
     }
 
-    function go(delta: number): void { history.go(delta); }
+    function go(delta: number): void {
+        if (_isMemoryMode) { _goMemory(delta); return; }
+        history.go(delta);
+    }
 
     function isActive(path: string, exact = true): boolean {
         const cur = current.value;
@@ -839,7 +929,12 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
     function resolve(path: string): ResolvedRoute {
         const m = matchFlat(path, flat);
         if (!m) return { matched: false, params: {}, route: undefined };
-        return { matched: true, params: m.params, route: m.route.record };
+        return { matched: true, params: m.params, route: m.route.record, meta: m.route.meta };
+    }
+
+    function _resolveHref(location: RouteLocation): { appPath: string; href: string } {
+        const { pathname, stringQuery } = _resolveLocation(location);
+        return { appPath: pathname, href: buildUrl(pathname, stringQuery) };
     }
 
     function beforeEach(guard: NavigationGuard): () => void {
@@ -858,51 +953,79 @@ export function createRouter(routes: RouteRecord[], options?: RouterOptions): Ro
         };
     }
 
+    let _disposed = false;
+    function dispose(): void {
+        if (_disposed) return;
+        _disposed = true;
+        _hasNavigated = true;
+        _navGeneration++;
+        if (_ownListenerCleanup) {
+            _ownListenerCleanup();
+            if (_currentPopstateCleanup === _ownListenerCleanup) {
+                _currentPopstateCleanup = null;
+            }
+            _ownListenerCleanup = null;
+        }
+        if (_currentRouter === router) {
+            _currentRouter = null;
+        }
+    }
+
     const router: RouterInternal = {
         current, params, query, intent, canGoBack,
         base: _base || "/",
         navigate, replace, back, forward, go,
-        isActive, resolve,
+        isActive, resolve, dispose,
         beforeEach, afterEach, routes,
-        _flat: flat, _guards, _base, _mode,
+        _flat: flat, _guards, _base, _mode, _resolveHref,
     };
 
-    if (_currentRouter) {
-        console.warn(
-            "[elur] A router already exists. The previous router is being replaced. " +
-            "Only one router instance should be active at a time.",
-        );
+    if (!_isMemoryMode) {
+        if (_currentRouter) {
+            console.warn(
+                "[elur] A router already exists. The previous router is being replaced. " +
+                "Only one router instance should be active at a time.",
+            );
+        }
+        _currentRouter = router;
+    } else if (!_currentRouter) {
+        _currentRouter = router;
     }
-    _currentRouter = router;
 
     queueMicrotask(() => {
-        if (_hasNavigated) return;
+        if (_hasNavigated || _disposed) return;
 
         const m = matchFlat(initialPath, flat);
         _runGuards(
             initialPath,
             "",
-            m?.route.beforeEnter,
+            m?.route.beforeEnterChain,
             () => { /* allowed */ },
             () => {
                 const fallback = "/";
-                const url = buildUrl(fallback, {});
-                if (_isHashMode) {
-                    _hashScrollPositions.set(routeKey(fallback, {}), { left: 0, top: 0 });
-                    history.replaceState(history.state, "", url);
+                if (_isMemoryMode) {
+                    _memoryStack[_currentPosition] = { pathname: fallback, query: {} };
                 } else {
-                    history.replaceState(
-                        buildHistoryState({}, { left: 0, top: 0 }, _currentPosition),
-                        "",
-                        url,
-                    );
+                    const url = buildUrl(fallback, {});
+                    if (_isHashMode) {
+                        _hashScrollPositions.set(routeKey(fallback, {}), { left: 0, top: 0 });
+                        history.replaceState(history.state, "", url);
+                    } else {
+                        history.replaceState(
+                            buildHistoryState({}, { left: 0, top: 0 }, _currentPosition),
+                            "",
+                            url,
+                        );
+                    }
                 }
                 const fm = matchFlat(fallback, flat);
-                intent.value = { action: "replace", direction: "root" };
-                current.value = fallback;
-                params.value = fm?.params ?? {};
-                query.value = {};
-                canGoBack.value = _currentPosition > 0;
+                batch(() => {
+                    intent.value = { action: "replace", direction: "root" };
+                    current.value = fallback;
+                    params.value = fm?.params ?? {};
+                    query.value = {};
+                    canGoBack.value = _currentPosition > 0;
+                });
                 _applyScroll(fallback, initialPath, null);
             },
         );
@@ -927,6 +1050,8 @@ export function _resetRouter(): void {
     _mountedRouters.length = 0;
 }
 
+const EMPTY_SLOT = Symbol("elur.router.empty");
+
 export class RouterView extends ElurComponent {
     private _depth: number;
     private _router?: RouterInternal;
@@ -940,56 +1065,113 @@ export class RouterView extends ElurComponent {
     render(): ElurTemplate {
         const depth = this._depth;
         const explicitRouter = this._router;
-        return html`<div class="router-view">${() => {
+
+        // Memoized selector so parent layout levels (depth < chain.length - 1 or routes with children)
+        // trigger Computed early-cutoff and DO NOT remount when only a child route changes.
+        const activeEntry = computed<
+            | { kind: "not-found"; path: string }
+            | typeof EMPTY_SLOT
+            | (() => RouteView)
+            | { kind: "leaf"; factory: () => RouteView; path: string }
+        >(() => {
             const router = explicitRouter ?? elurRouter() as RouterInternal;
-            const matched = matchFlat(router.current.value, router._flat);
-            if (!matched) {
+            const path = router.current.value;
+            const matched = matchFlat(path, router._flat);
+            if (!matched) return { kind: "not-found", path };
+            if (depth >= matched.route.chain.length) return EMPTY_SLOT;
+            const factory = matched.route.chain[depth];
+            if (!factory) return EMPTY_SLOT;
+            const isLayout = depth < matched.route.chain.length - 1 || Boolean(matched.route.record.children?.length);
+            if (isLayout) return factory;
+            return { kind: "leaf", factory, path };
+        });
+
+        return html`<div class="router-view">${() => {
+            const entry = activeEntry.value;
+            if (entry === EMPTY_SLOT) {
+                return html`<span></span>`;
+            }
+            if (typeof entry === "function") {
+                return entry();
+            }
+            if (entry.kind === "not-found") {
                 return html`
                     <div style="color:#f87171;padding:16px 0">
-                        404 — Route not found: <strong>${router.current.value}</strong>
+                        404 — Route not found: <strong>${entry.path}</strong>
                     </div>
                 `;
             }
-            if (depth >= matched.route.chain.length) {
-                return html`
-                    <span></span>
-                `;
-            }
-            const factory = matched.route.chain[depth];
-            // chain entries can be undefined when the route was registered without
-            // a `component` (typical when an outlet auto-bootstraps the router).
-            // In that case there's nothing to render at this depth.
-            if (!factory) return html`
-                <span></span>
-            `;
-            return factory();
+            return entry.factory();
         }}</div>`;
     }
 }
 
-export class Link extends ElurComponent {
-    private _to: string;
-    private _label: string;
-    private _router?: RouterInternal;
+export interface LinkOptions {
+    router?: Router;
+    class?: string;
+    activeClass?: string;
+    exact?: boolean;
+    target?: string;
+    rel?: string;
+}
 
-    constructor(to: string, label: string, router?: Router) {
+function isRouterInstance(v: Router | LinkOptions | undefined): v is Router {
+    return typeof v === "object" && v !== null && "navigate" in v && "current" in v;
+}
+
+export class Link extends ElurComponent {
+    private _to: RouteLocation;
+    private _label: string | RouteView;
+    private _opts: LinkOptions;
+
+    constructor(to: RouteLocation, label: string | RouteView, optionsOrRouter?: Router | LinkOptions) {
         super();
         this._to = to;
         this._label = label;
-        this._router = router as RouterInternal | undefined;
+        this._opts = isRouterInstance(optionsOrRouter)
+            ? { router: optionsOrRouter }
+            : (optionsOrRouter ?? {});
     }
 
     render(): ElurTemplate {
         const to = this._to;
         const label = this._label;
-        const router = this._router ?? elurRouter() as RouterInternal;
-        const appPath = to.startsWith("/") ? to : "/" + to;
-        const fullPath = (router._base ? (router._base + appPath) : appPath).replace(/\/+/g, "/");
-        const href = router._mode === "hash" ? "#" + fullPath : fullPath;
+        const opts = this._opts;
+        const router = (opts.router as RouterInternal | undefined) ?? elurRouter() as RouterInternal;
+        const { appPath, href } = router._resolveHref(to);
+        const exact = opts.exact ?? true;
+        const useClasses = opts.class !== undefined || opts.activeClass !== undefined;
+        const baseClass = opts.class ?? "";
+        const activeClass = opts.activeClass ?? "";
+        const target = opts.target;
+        const rel = opts.rel;
+
+        const onClick = (e: Event) => {
+            const me = e as MouseEvent;
+            if (me.metaKey || me.ctrlKey || me.shiftKey || me.altKey || me.button !== 0) return;
+            if (target && target !== "_self") return;
+            e.preventDefault();
+            router.navigate(to);
+        };
+
+        if (useClasses) {
+            return html`<a
+                href=${href}
+                target=${target}
+                rel=${rel}
+                class=${() => {
+                    const active = router.isActive(appPath, exact);
+                    return active && activeClass
+                        ? (baseClass ? `${baseClass} ${activeClass}` : activeClass)
+                        : baseClass;
+                }}
+                @click=${onClick}>${label}</a>`;
+        }
+
         return html`
-            <a     href=${href}     style=${() => router.current.value === appPath
+            <a     href=${href}     target=${target}     rel=${rel}     style=${() => router.isActive(appPath, exact)
                 ? "color:#38bdf8;font-weight:700;text-decoration:none;cursor:pointer;padding:4px 10px;border-radius:4px;background:#0c2a3a"
-                : "color:#a3a3a3;text-decoration:none;cursor:pointer;padding:4px 10px;border-radius:4px"}     @click=${(e: Event) => { e.preventDefault(); router.navigate(to); }}>${label}</a>
+                : "color:#a3a3a3;text-decoration:none;cursor:pointer;padding:4px 10px;border-radius:4px"}     @click=${onClick}>${label}</a>
         `;
     }
 }
@@ -1014,9 +1196,11 @@ export function _debugGetRouterInternal(): _RouterDebugInternal | null {
     const internal = router as RouterInternal;
     const currentPath = internal.current.value;
     const matched = matchFlat(currentPath, internal._flat);
-    const routeGuard = matched?.route.beforeEnter;
+    const routeGuards = matched?.route.beforeEnterChain ?? [];
     const names = internal._guards.map((g, idx) => g.name || `beforeEach#${idx + 1}`);
-    if (routeGuard) names.push(routeGuard.name || "beforeEnter");
+    for (let i = 0; i < routeGuards.length; i++) {
+        names.push(routeGuards[i].name || (routeGuards.length > 1 ? `beforeEnter#${i + 1}` : "beforeEnter"));
+    }
     return {
         mode: internal._mode,
         base: internal._base || "/",
@@ -1026,7 +1210,7 @@ export function _debugGetRouterInternal(): _RouterDebugInternal | null {
         matchedPath: matched?.route.fullPath ?? null,
         activeGuards: {
             globalCount: internal._guards.length,
-            hasRouteGuard: Boolean(routeGuard),
+            hasRouteGuard: routeGuards.length > 0,
             names,
         },
     };

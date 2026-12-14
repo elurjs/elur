@@ -4,6 +4,7 @@ import {
     computed,
     batch,
     watch,
+    _ELUR_SIGNAL_SOURCE,
     type WatchOptions,
 } from "./reactivity.js";
 
@@ -28,9 +29,13 @@ export type StoreSignals<T extends object> = {
  */
 export class ReadonlySignal<T> extends Signal<T> {
     private readonly label: string;
+    private readonly _source: Signal<T>;
+    readonly [_ELUR_SIGNAL_SOURCE]: Signal<T>;
     constructor(source: Signal<T>, label: string = "ReadonlySignal") {
         super(source.peek());
         this.label = label;
+        this._source = source;
+        this[_ELUR_SIGNAL_SOURCE] = source;
 
         Object.defineProperty(this, "value", {
             get: () => source.value,
@@ -40,6 +45,10 @@ export class ReadonlySignal<T> extends Signal<T> {
 
         this.update = () => { throw new Error(`[elur] "${this.label}" is read-only.`); };
         this.dispose = () => { throw new Error(`[elur] Cannot dispose "${this.label}" directly.`); };
+    }
+
+    override peek(): T {
+        return this._source.peek();
     }
 }
 
@@ -276,7 +285,9 @@ export function createStore<
 
     function $reset(): void {
         const current = $snapshot();
-        let next: Partial<T> = _baseline;
+        // Custom `serialize` is cached once at creation (contract); default baseline is cloned
+        // on each reset so later mutations cannot corrupt `_baseline`.
+        let next: Partial<T> = serialize ? _baseline : structuredClone(_baseline);
         for (const guard of _guardFns) {
             const result = guard(next, current);
             if (result !== undefined) {
@@ -366,6 +377,8 @@ export function createStore<
         }
     }
 
+    const getterDisposers: Array<() => void> = [];
+
     if (gettersFactory) {
         const raw = gettersFactory(typedSignals);
         for (const key of Object.keys(raw)) {
@@ -388,12 +401,13 @@ export function createStore<
             }
 
             occupiedKeys.add(key);
+            getterDisposers.push(() => sig.dispose());
             (store as Record<string, unknown>)[key] =
                 makeReadonly(sig, `getter "${key}" in store "${name}"`);
         }
     }
 
-    const cleanups: Array<() => void> = [() => _stateComputed.dispose()];
+    const cleanups: Array<() => void> = [() => _stateComputed.dispose(), ...getterDisposers];
 
     for (const plugin of plugins) {
         try {

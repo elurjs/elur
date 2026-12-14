@@ -2,10 +2,17 @@ import {
     _debugComponentMountStart,
     _debugComponentMountEnd,
     _debugComponentUnmount,
+    isElurComponent,
     type ElurComponent,
 } from "../lifecycle.js";
 import { type _captureContextSnapshot } from "../context.js";
-import { adaptClassComponent } from "../component-kernel.js";
+import {
+    adaptClassComponent,
+    ComponentInstance,
+    isComponentInvocation,
+    type ComponentInvocation,
+} from "../component-kernel.js";
+import type { ElurTemplate } from "./types.js";
 
 // =============================================================================
 // --- Component mounting sobre el kernel unificado (A.6–A.9) ---
@@ -158,4 +165,31 @@ export function _mountComponentDeferred(
         ci.unmount();
         _debugComponentUnmount(inst);
     });
+}
+
+/**
+ * Monta cualquier contenido renderizable (`ElurTemplate`, `ElurComponent` o
+ * `ComponentInvocation` de `defineComponent`) de forma uniforme.
+ */
+export function _mountRenderable(
+    content: ElurTemplate | ElurComponent | ComponentInvocation<any>,
+    parent: Node,
+    before: Node | null,
+    silent = false,
+): () => void {
+    if (isElurComponent(content)) {
+        return silent
+            ? _mountComponentSilent(content, parent, before)
+            : _mountComponent(content, parent, before);
+    }
+    if (isComponentInvocation(content)) {
+        const inst = new ComponentInstance(content);
+        try {
+            inst.mount(parent, before, { deferOnMount: (fire) => _deferOnMount(fire) });
+        } catch (err) {
+            if (!silent) throw err;
+        }
+        return () => inst.unmount();
+    }
+    return content._render(parent, before);
 }

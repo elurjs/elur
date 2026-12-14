@@ -1,8 +1,14 @@
-import { isElurComponent } from "../lifecycle.js";
 import type { ElurComponent } from "../lifecycle.js";
+import type { ComponentInvocation } from "../component-kernel.js";
 import { provide, inject, createInjectionKey } from "../context.js";
-import type { ElurTemplate, ElurMountHandle, ElurRef, PortalOutlet } from "./types.js";
-import { _mountComponent } from "./mount-helpers.js";
+import {
+    ELUR_RENDER_PROTOCOL,
+    type ElurTemplate,
+    type ElurMountHandle,
+    type ElurRef,
+    type PortalOutlet,
+} from "./types.js";
+import { _mountRenderable } from "./mount-helpers.js";
 
 // =============================================================================
 // --- PortalOutlet ---
@@ -15,26 +21,46 @@ export function createPortalOutlet(): PortalOutlet {
 
 /** Declares the DOM anchor for a PortalOutlet inside a template. */
 export function portalOutlet(outlet: PortalOutlet): ElurTemplate {
+    const _render = (parent: Node, before: Node | null): (() => void) => {
+        const el = document.createElement("div");
+        el.setAttribute("data-elur-outlet", "");
+        outlet._container = el;
+        parent.insertBefore(el, before);
+        return () => {
+            outlet._container = null;
+            el.remove();
+        };
+    };
+
     return {
         __isElurTemplate: true as const,
+        [ELUR_RENDER_PROTOCOL]: {
+            renderServer: () => '<div data-elur-outlet=""></div>',
+            hydrateDom(ctx) {
+                const start = ctx.bounds?.start.nextSibling ?? ctx.parent.firstChild;
+                const end = ctx.bounds?.end ?? null;
+                let cur: Node | null = start;
+                while (cur && cur !== end) {
+                    if (cur.nodeType === 1 && (cur as Element).hasAttribute("data-elur-outlet")) {
+                        outlet._container = cur as Element;
+                        return () => {
+                            outlet._container = null;
+                        };
+                    }
+                    cur = cur.nextSibling;
+                }
+                return _render(ctx.parent, end);
+            },
+        },
         mount(container: Element | string): ElurMountHandle {
             const el =
                 typeof container === "string"
                     ? (document.querySelector(container) ?? document.body)
                     : container;
-            const cleanup = this._render(el, null);
+            const cleanup = _render(el, null);
             return { unmount: cleanup };
         },
-        _render(parent: Node, before: Node | null): () => void {
-            const el = document.createElement("div");
-            el.setAttribute("data-elur-outlet", "");
-            outlet._container = el;
-            parent.insertBefore(el, before);
-            return () => {
-                outlet._container = null;
-                el.remove();
-            };
-        },
+        _render,
     };
 }
 
@@ -47,43 +73,46 @@ export function portalOutlet(outlet: PortalOutlet): ElurTemplate {
  * Useful for modals, tooltips, and overlays that must escape overflow clipping.
  * Returns a ElurTemplate — works inside reactive conditionals.
  *
- * @param content  Template or component to render.
- * @param target   CSS selector, Element, PortalOutlet, or ElurRef. Defaults to `document.body`.
+ * @param content  Template, class component, or functional component to render.
+ * @param target   CSS selector, Element, PortalOutlet, or ElurRef. Defaults to `document.body` on client.
  */
 export function portal(
-    content: ElurTemplate | ElurComponent,
-    target: Element | string | PortalOutlet | ElurRef<Element> = document.body
+    content: ElurTemplate | ElurComponent | ComponentInvocation<any>,
+    target?: Element | string | PortalOutlet | ElurRef<Element>,
 ): ElurTemplate {
+    const _render = (_parent: Node, _before: Node | null): (() => void) => {
+        const resolvedTarget = target ?? document.body;
+        let targetEl: Element;
+        if (typeof resolvedTarget === "string") {
+            targetEl = document.querySelector(resolvedTarget) ?? document.body;
+        } else if (typeof Element !== "undefined" && resolvedTarget instanceof Element) {
+            targetEl = resolvedTarget;
+        } else if ("__isPortalOutlet" in resolvedTarget) {
+            targetEl = (resolvedTarget as PortalOutlet)._container ?? document.body;
+        } else {
+            targetEl = (resolvedTarget as ElurRef<Element>).el ?? document.body;
+        }
+
+        return _mountRenderable(content, targetEl, null);
+    };
+
     return {
         __isElurTemplate: true as const,
+        [ELUR_RENDER_PROTOCOL]: {
+            renderServer: () => "",
+            hydrateDom: (ctx) => _render(ctx.parent, ctx.bounds?.end ?? null),
+        },
 
         mount(container: Element | string): ElurMountHandle {
             const el =
                 typeof container === "string"
                     ? (document.querySelector(container) ?? document.body)
                     : container;
-            const cleanup = this._render(el, null);
+            const cleanup = _render(el, null);
             return { unmount: cleanup };
         },
 
-        _render(_parent: Node, _before: Node | null): () => void {
-            let targetEl: Element;
-            if (typeof target === "string") {
-                targetEl = document.querySelector(target) ?? document.body;
-            } else if (target instanceof Element) {
-                targetEl = target;
-            } else if ("__isPortalOutlet" in target) {
-                targetEl = (target as PortalOutlet)._container ?? document.body;
-            } else {
-                targetEl = (target as ElurRef<Element>).el ?? document.body;
-            }
-
-            if (isElurComponent(content)) {
-                return _mountComponent(content, targetEl, null);
-            }
-
-            return content._render(targetEl, null);
-        },
+        _render,
     };
 }
 

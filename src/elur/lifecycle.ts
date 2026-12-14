@@ -1,4 +1,5 @@
 import type { ElurTemplate } from "./template/index.js";
+import type { ComponentInvocation } from "./component-kernel.js";
 
 // --- ElurChildren ---
 
@@ -6,7 +7,8 @@ import type { ElurTemplate } from "./template/index.js";
 export type ElurChildren =
     | ElurTemplate
     | ElurComponent
-    | Array<ElurTemplate | ElurComponent>
+    | ComponentInvocation<any>
+    | Array<ElurTemplate | ElurComponent | ComponentInvocation<any>>
     | null
     | undefined;
 

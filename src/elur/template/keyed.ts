@@ -1,5 +1,6 @@
 import type { ElurTemplate, KeyedList, KEntry } from "./types.js";
 import type { ElurComponent } from "../lifecycle.js";
+import type { ComponentInvocation } from "../component-kernel.js";
 
 // =============================================================================
 // --- repeat() ---
@@ -12,7 +13,7 @@ import type { ElurComponent } from "../lifecycle.js";
 export function repeat<T>(
     items: T[],
     keyFn: (item: T, index: number) => string | number,
-    renderFn: (item: T, index: number) => ElurTemplate | ElurComponent
+    renderFn: (item: T, index: number) => ElurTemplate | ElurComponent | ComponentInvocation<any>
 ): KeyedList<T> {
     return { __isKeyedList: true as const, items, keyFn, renderFn };
 }

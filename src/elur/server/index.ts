@@ -11,7 +11,7 @@ import {
     type TemplateBindingContext,
     type TemplateDescriptor,
 } from "../template/types.js";
-import { isUrlAttrName, sanitizeUrl } from "../template/sanitize.js";
+import { isUrlAttrName, isExecutableAttrName, sanitizeUrl } from "../template/sanitize.js";
 import { normalizeRepeatKey, serializeRepeatKey } from "../template/keyed.js";
 import { Signal, untrack, runWithOwner } from "../reactivity.js";
 import { isElurSlot } from "../component-kernel.js";
@@ -21,6 +21,27 @@ import { isDerivedBinding } from "../template/types.js";
 // callback parameters in the same module (esbuild bug with shared chunks).
 const isTemplate = isElurTemplate;
 const isKeyed = isKeyedList;
+
+function serializePropsChunks(resolved: unknown, index: number): RenderChunk[] {
+    const out: RenderChunk[] = [];
+    if (resolved == null || typeof resolved !== "object") return out;
+    for (const [k, v] of Object.entries(resolved as Record<string, unknown>)) {
+        const valueAttr = k.startsWith("aria-") || k.startsWith("data-");
+        if (v == null || (v === false && !valueAttr) || typeof v === "function") continue;
+        const name = k === "className" ? "class" : k;
+        if (isExecutableAttrName(name) || /[\s"'/>=]/.test(name)) continue;
+        const s = name === "style" && typeof v === "object"
+            ? Object.entries(v as Record<string, unknown>)
+                .filter(([, sv]) => sv != null)
+                .map(([sk, sv]) => `${sk.includes("-") ? sk : sk.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}:${sv}`)
+                .join(";")
+            : valueAttr
+                ? String(v)
+                : v === true ? "" : String(v);
+        out.push({ type: "markup", value: ` ${name}="${escapeAttribute(isUrlAttrName(name) ? sanitizeUrl(s) : s)}"`, index });
+    }
+    return out;
+}
 
 export interface RenderErrorInfo {
     /** Binding index inside the descriptor (or -1 for root/component errors). */
@@ -328,24 +349,9 @@ function makeSsrEmit(state: RenderState, compiledHydrate: boolean): SsrEmit {
             if (attrName === "props") {
                 // Serializa cada entrada no-función del objeto como atributo —
                 // con la misma sanitización que el path normal (URL attrs,
-                // srcdoc y nombres inválidos bloqueados).
-                if (resolved != null && typeof resolved === "object") {
-                    for (const [k, v] of Object.entries(resolved as Record<string, unknown>)) {
-                        // aria-*/data-* serializan `false` como "false" (paridad
-                        // con el path DOM — aria-expanded="false" es semántico).
-                        const valueAttr = k.startsWith("aria-") || k.startsWith("data-");
-                        if (v == null || (v === false && !valueAttr) || typeof v === "function") continue;
-                        const name = k === "className" ? "class" : k;
-                        if (name === "srcdoc" || /[\s"'/>=]/.test(name)) continue;
-                        const s = name === "style" && typeof v === "object"
-                            ? Object.entries(v as Record<string, unknown>)
-                                .map(([sk, sv]) => `${sk.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}:${sv}`)
-                                .join(";")
-                            : v === true ? "" : String(v);
-                        chunks.push({ type: "markup", value: ` ${name}="${escapeAttribute(isUrlAttrName(name) ? sanitizeUrl(s) : s)}"`, index });
-                    }
-                }
-            } else if (attrName !== "ref" && resolved !== null && resolved !== undefined && resolved !== false) {
+                // srcdoc, on* strings y nombres inválidos bloqueados).
+                chunks.push(...serializePropsChunks(resolved, index));
+            } else if (attrName !== "ref" && !attrName.startsWith(".") && resolved !== null && resolved !== undefined && resolved !== false) {
                 const serialized = url ? sanitizeUrl(String(resolved)) : String(resolved);
                 const separator = /\s$/.test(prefix) ? "" : " ";
                 chunks.push({ type: "markup", value: `${separator}${attrName}="${escapeAttribute(serialized)}"`, index });
@@ -423,25 +429,12 @@ async function* renderDescriptorChunks(descriptor: TemplateDescriptor, state: Re
         const resolved = await resolveBindingValue(value);
         checkAbort(state);
         if (context.attrName === "props") {
-            // Igual que emit.attr: cada entrada no-función → atributo, con
-            // sanitización de URL attrs y bloqueo de srcdoc/nombres inválidos.
-            if (resolved != null && typeof resolved === "object") {
-                for (const [k, v] of Object.entries(resolved as Record<string, unknown>)) {
-                    if (v == null || v === false || typeof v === "function") continue;
-                    const name = k === "className" ? "class" : k;
-                    if (name === "srcdoc" || /[\s"'/>=]/.test(name)) continue;
-                    const s = name === "style" && typeof v === "object"
-                        ? Object.entries(v as Record<string, unknown>)
-                            .map(([sk, sv]) => `${sk.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}:${sv}`)
-                            .join(";")
-                        : v === true ? "" : String(v);
-                    yield { type: "markup", value: ` ${name}="${escapeAttribute(isUrlAttrName(name) ? sanitizeUrl(s) : s)}"`, index };
-                }
-            }
+            // Comparte exactamente el mismo serializador que emit.attr.
+            for (const c of serializePropsChunks(resolved, index)) yield c;
             if (state.markers && !compiledHydrate) yield { type: "markup", value: ` data-elur-a-${index}="props"`, index };
             continue;
         }
-        if (context.attrName !== "ref" && resolved !== null && resolved !== undefined && resolved !== false) {
+        if (context.attrName !== "ref" && !context.attrName.startsWith(".") && resolved !== null && resolved !== undefined && resolved !== false) {
             const serialized = context.url ? sanitizeUrl(String(resolved)) : String(resolved);
             const separator = /\s$/.test(prefix) ? "" : " ";
             yield { type: "markup", value: `${separator}${context.attrName}="${escapeAttribute(serialized)}"`, index };

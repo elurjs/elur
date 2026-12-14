@@ -1,4 +1,4 @@
-import { signal, computed, effect, batch } from "./reactivity.js";
+import { signal, computed, effect, batch, getOwner, runWithOwner, onCleanup } from "./reactivity.js";
 import type { Signal } from "./reactivity.js";
 
 // --- Validator ---
@@ -190,9 +190,15 @@ export function elurField<T, AllValues = unknown>(
         }
     });
 
+    // Only evaluate `getAllValues` when at least one validator expects cross-field values
+    // (2+ explicit parameters or rest args `v.length === 0`). Standard 1-arg validators stay O(1).
+    const needsAllValues =
+        !!getAllValues && fieldValidators.some((v) => v.length === 0 || v.length >= 2);
+
     const rawError = computed<string | null>(() => {
         if (_ext.value) return _ext.value;
-        const allValues = getAllValues?.();
+        if (fieldValidators.length === 0) return null;
+        const allValues = needsAllValues ? getAllValues!() : undefined;
         for (const v of fieldValidators) {
             const e = v(value.value, allValues);
             if (e) return e;
@@ -202,9 +208,9 @@ export function elurField<T, AllValues = unknown>(
 
     const error = computed<string | null>(() => {
         const isVisible =
-            validateOn === "input" ? dirty.value || touched.value :
+            validateOn === "input" ? dirty.value || touched.value || _submitted.value :
                 validateOn === "submit" ? _submitted.value :
-                    touched.value;
+                    touched.value || _submitted.value;
         if (!isVisible) return null;
         return rawError.value;
     });
@@ -236,8 +242,10 @@ export function elurField<T, AllValues = unknown>(
     }
 
     const onInput = (e: Event): void => {
-        value.value = coerce(e.target);
-        dirty.value = true;
+        batch(() => {
+            value.value = coerce(e.target);
+            dirty.value = true;
+        });
     };
 
     const onBlur = (): void => { touched.value = true; };
@@ -332,13 +340,18 @@ export function elurFieldArray<T extends Record<string, unknown>>(
     fieldValidators: { [K in keyof T]?: Validator<T[K], unknown>[] } = {},
     validateOn: ValidateOn = "blur",
 ): FieldArrayState<T> {
+    const owner = getOwner();
+
     function makeGroup(item: T): { [K in keyof T]: FieldState<T[K]> } {
-        const group = {} as { [K in keyof T]: FieldState<T[K]> };
-        for (const key in item) {
-            const vs = (fieldValidators[key] ?? []) as Validator<T[typeof key], unknown>[];
-            (group as Record<string, unknown>)[key] = elurField(item[key], vs, validateOn);
-        }
-        return group;
+        const build = () => {
+            const group = {} as { [K in keyof T]: FieldState<T[K]> };
+            for (const key in item) {
+                const vs = (fieldValidators[key] ?? []) as Validator<T[typeof key], unknown>[];
+                (group as Record<string, unknown>)[key] = elurField(item[key], vs, validateOn);
+            }
+            return group;
+        };
+        return owner ? runWithOwner(owner, build) : build();
     }
 
     const fields = signal<Array<{ [K in keyof T]: FieldState<T[K]> }>>(
@@ -348,6 +361,10 @@ export function elurFieldArray<T extends Record<string, unknown>>(
     let currentInitialItems = initialItems;
 
     const length = computed(() => fields.value.length);
+
+    if (owner) {
+        onCleanup(() => _dispose());
+    }
 
     function append(value: T): void {
         fields.value = [...fields.value, makeGroup(value)];
@@ -573,7 +590,11 @@ export interface FormOptions<T extends Record<string, unknown>> {
     validate?: (
         values: T
     ) => Record<string, string | string[] | null | undefined> | null | undefined;
+    /** Optional error handler invoked if an async submit callback rejects. */
+    onSubmitError?: (error: unknown) => void;
 }
+
+const UNSAFE_PATH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -585,6 +606,7 @@ function flattenValuePaths(
     out: Array<[string, unknown]> = [],
 ): Array<[string, unknown]> {
     for (const [key, next] of Object.entries(value)) {
+        if (UNSAFE_PATH_KEYS.has(key)) continue;
         const path = prefix ? `${prefix}.${key}` : key;
         if (isPlainRecord(next) && Object.keys(next).length > 0) {
             flattenValuePaths(next, path, out);
@@ -597,6 +619,9 @@ function flattenValuePaths(
 
 function setAtPath(target: Record<string, unknown>, path: string, value: unknown): void {
     const parts = path.split(".");
+    for (const part of parts) {
+        if (UNSAFE_PATH_KEYS.has(part)) return;
+    }
     let current: Record<string, unknown> = target;
 
     for (let i = 0; i < parts.length - 1; i++) {
@@ -634,17 +659,19 @@ export function createForm<T extends Record<string, unknown>>(
         return r as T;
     }
 
+    const values = computed<T>(() => {
+        return snapshotValues();
+    });
+
+    const getSharedValues = (): T => values.value;
+
     for (const [path, initialValue] of flattenValuePaths(initialValues)) {
         const vs = validatorsByPath?.[path] ?? [];
-        fields[path] = elurField<unknown, T>(initialValue, vs, validateOn, snapshotValues);
+        fields[path] = elurField<unknown, T>(initialValue, vs, validateOn, getSharedValues);
     }
 
     const isSubmitting = signal(false);
     const submitCount = signal(0);
-
-    const values = computed<T>(() => {
-        return snapshotValues();
-    });
 
     const errors = computed<FieldErrors<T>>(() => {
         const r: FieldErrors<T> = {};
@@ -678,7 +705,9 @@ export function createForm<T extends Record<string, unknown>>(
     });
 
     function setErrors(errs: FieldErrors<T>): void {
-        for (const k in errs) fields[k]?._setExternalError(errs[k] ?? null);
+        batch(() => {
+            for (const k in errs) fields[k]?._setExternalError(errs[k] ?? null);
+        });
     }
 
     function setValue(
@@ -711,15 +740,17 @@ export function createForm<T extends Record<string, unknown>>(
     }
 
     function reset(newInitialValues?: T): void {
-        if (newInitialValues) {
-            for (const [path, v] of flattenValuePaths(newInitialValues)) {
-                const field = fields[path];
-                if (field) field._setInitialValue(v);
+        batch(() => {
+            if (newInitialValues) {
+                for (const [path, v] of flattenValuePaths(newInitialValues)) {
+                    const field = fields[path];
+                    if (field) field._setInitialValue(v);
+                }
             }
-        }
-        for (const k in fields) fields[k].reset();
-        isSubmitting.value = false;
-        submitCount.value = 0;
+            for (const k in fields) fields[k].reset();
+            isSubmitting.value = false;
+            submitCount.value = 0;
+        });
     }
 
     function dispose(): void {
@@ -735,10 +766,12 @@ export function createForm<T extends Record<string, unknown>>(
     function handleSubmit(fn: (values: T) => void | Promise<void>) {
         return (e: Event): void => {
             e.preventDefault();
+            if (isSubmitting.peek()) return;
 
-            submitCount.value++;
-
-            for (const k in fields) fields[k]._forceVisible();
+            batch(() => {
+                submitCount.value++;
+                for (const k in fields) fields[k]._forceVisible();
+            });
 
             const currentValues = values.value;
 
@@ -768,11 +801,15 @@ export function createForm<T extends Record<string, unknown>>(
             if (result instanceof Promise) {
                 isSubmitting.value = true;
 
-                result
-                    .finally(() => {
+                result.then(
+                    () => {
                         isSubmitting.value = false;
-                    })
-                    .catch(() => { });
+                    },
+                    (err) => {
+                        isSubmitting.value = false;
+                        options.onSubmitError?.(err);
+                    },
+                );
             }
         };
     }

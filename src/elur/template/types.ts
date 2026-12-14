@@ -146,7 +146,10 @@ export interface KeyedList<T = unknown> {
     readonly __isKeyedList: true;
     readonly items: T[];
     readonly keyFn: (item: T, index: number) => string | number;
-    readonly renderFn: (item: T, index: number) => ElurTemplate | import("../lifecycle.js").ElurComponent;
+    readonly renderFn: (
+        item: T,
+        index: number,
+    ) => ElurTemplate | import("../lifecycle.js").ElurComponent | import("../component-kernel.js").ComponentInvocation<any>;
 }
 
 export interface KEntry {
@@ -168,17 +171,21 @@ export interface PortalOutlet {
     _container: Element | null;
 }
 
-/** Fallback: a static template/component, or a factory receiving the error. */
-export type ErrorFallback =
+/** Renderable content accepted by templates, portals, transitions, and error boundaries. */
+export type RenderableContent =
     | ElurTemplate
     | import("../lifecycle.js").ElurComponent
-    | ((err: unknown) => ElurTemplate | import("../lifecycle.js").ElurComponent);
+    | import("../component-kernel.js").ComponentInvocation<any>;
+
+/** Fallback: a static template/component, or a factory receiving the error. */
+export type ErrorFallback =
+    | RenderableContent
+    | ((err: unknown) => RenderableContent);
 
 /** Content that can be wrapped with `transition()`. */
 export type TransitionContent =
-    | ElurTemplate
-    | import("../lifecycle.js").ElurComponent
-    | (() => ElurTemplate | import("../lifecycle.js").ElurComponent | null);
+    | RenderableContent
+    | (() => RenderableContent | null);
 
 export const COMMENT = {
     SCOPE: "elur-scope",

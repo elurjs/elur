@@ -35,6 +35,16 @@ export function _setContextScopeResolver(
     _primaryResolver = resolver;
 }
 
+/** @internal — true when a primary scope resolver (e.g. SSR ALS) is active. */
+export function _hasPrimaryContextResolver(): boolean {
+    return _primaryResolver?.() !== undefined;
+}
+
+/** @internal — pushes a specific Map frame onto the active stack (used by SSR ComponentInstance). */
+export function _pushContextFrame(frame: Map<unknown, unknown>): void {
+    currentStack().push(frame);
+}
+
 /**
  * @internal — añade un resolver secundario consultado sólo si el primario
  * devuelve undefined. Devuelve una función para quitarlo.

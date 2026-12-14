@@ -4,6 +4,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## v4.1.0
+
+### Security
+
+- **`props=` XSS hardening (client & SSR)** — blocked `srcdoc` case-insensitively (`SRCDOC`, `srcDoc`, etc.) and blocked executable `on*` attributes with non-function (string) values in both `applyElementProps` and SSR (`renderToString` / `renderToChunks`). Aligned SSR `props=` serialization with client behavior for boolean `aria-*` / `data-*` attributes (`"true"`/`"false"`) and omitted `null`/`undefined` entries in `style` objects.
+- **Form path sanitization** — `setAtPath()` and `flattenValuePaths()` in `createForm()` now ignore `__proto__`, `constructor`, and `prototype` keys to prevent prototype pollution.
+
+### Fixed
+
+- **`Computed.peek()` & `ReadonlySignal` (T1 bindings)** — `Computed.peek()` now refreshes cold/dirty computeds via `untrack()` instead of returning stale `undefined`. `ReadonlySignal` (store getters and `$stateSignal`) now proxies `peek()` and exposes the underlying source to `_bindSignal` / `_bindDerived` so T1/T2 compiled bindings remain reactive.
+- **Compiled binding liveness & error recovery** — `SignalBinding.dispose()` and `DerivedBinding.dispose()` now call `drainReleaseQueue()` so upstream `Computed` nodes unsubscribe immediately when `liveCount` reaches 0, and compare values with `Object.is` (fixing `NaN` loops). `TextBindingNode.run()` now resets state in `finally` and routes errors to owner error boundaries.
+- **Reactivity edge cases** — `watch(sig, cb, { immediate: true, once: true })` now stops immediately after the initial synchronous invocation; `EffectNode.run()` clears `_cleanup` before invoking `_fn` so a throwing run cannot double-invoke cleanup on disposal; scheduler `yieldControl()` resets `flushing` while yielded so user interactions flush immediately.
+- **DOM write cancellation** — `queueDomWrite` / `queueDOMWrite` entries are now cancelable on unmount or binding type switch (text → template in the same tick no longer clobbers the mounted template or re-attaches listeners after `clearApplied()`).
+- **Event modifiers** — delegated and direct listeners now evaluate `.self` and keyboard modifiers *before* calling `preventDefault()` / `stopPropagation()`, and `.once` combined with key/`.self` filters only detaches once a matching event fires.
+- **Store & plugins** — `store.$reset()` now clones default baselines with `structuredClone` (preserving the single-call contract for custom `serialize`), `$dispose()` disposes getter `Computed`s, and `persistPlugin()` guards SSR environments without `localStorage` and clears pending debounce timers on `$dispose()`.
+- **SSR & hydration parity** — `ComponentInstance` SSR now keeps the `provide()` context frame open while rendering children; hydration mismatch recovery (`"remount"` / `"warn-remount"`) clears stale SSR DOM and allocates a fresh `Owner` so subsequent `unmount()` disposes cleanly; post-hydration dynamic `ElurComponent` mounts run full lifecycle + context via `ComponentInstance`; `portal()`, `transition()`, `createErrorBoundary()`, and `suspend()` implement `ELUR_RENDER_PROTOCOL` for SSR/hydration and accept `ComponentInvocation` (`defineComponent`).
+- **v4 DevTools** — updated signal subscriber inspection from legacy `_subs` to v4 `liveCount`, switched to additive debug hook registration (`_addSignalDebugHooks` / `_addComponentDebugHooks`), and eliminated duplicate component mount events.
+- **Router** — nested routes now inherit parent `beforeEnter` guards and merge parent `meta` (exposed on `resolve(path).meta`); navigation commits are wrapped in `batch()`; async guard errors are caught (with optional `onError` callback); `RouterView` preserves parent layout instances across child route transitions; `Link` accepts `LinkOptions` (`class`, `activeClass`, `exact`, `target`, `rel`, named routes) and preserves native Ctrl/Meta/Middle-click behavior.
+- **Async (`suspend` & `lazy`)** — `suspend()` passes an `AbortSignal` (`({ signal }) => ...`), guards against stale promise races and post-unmount updates, `.unref()`s the GC timer for Node/SSR, injects spinner keyframes once in `<head>`, and awaits data during SSR; `lazy()` supports `defineComponent` / functional components and deduplicates concurrent imports.
+- **Forms** — `elurField` avoids cross-field `getAllValues()` subscriptions for 1-argument validators (O(N²) → O(1) per keystroke) and shares the form's `values` computed for cross-field validators; `setValue(..., { shouldValidate: true })` now reveals errors under default `validateOn: "blur"`; `handleSubmit()` blocks double submission while `isSubmitting` is true, batches state writes, and supports `options.onSubmitError`; `elurFieldArray` binds dynamic item groups to the enclosing owner and cleans up on owner disposal.
+- **`liveList` mounting** — `liveList` resolves its live parent from `zoneEnd.parentNode` instead of caching a staging `DocumentFragment`, and batches index signal updates on `insert` / `remove` / `move`.
+
+### Added
+
+- **`svg\`\`` tagged template** — SVG-namespaced template helper (`http://www.w3.org/2000/svg`) for standalone SVG fragments and subtemplates, exported from `@elurjs/core` and `@elurjs/core/template`.
+- **`.prop=` property binding syntax** — direct DOM property binding (e.g. `.indeterminate=${...}`, Web Component properties) in `html\`\`` and `svg\`\``.
+- **Router `"memory"` mode & `router.dispose()`** — SSR/test-safe memory routing (`mode: "memory"`, `initialPath`) and deterministic listener cleanup.
+- **Suspense cache utilities** — exported `invalidateSuspenseCache(key?)` and `configureSuspenseCache({ cacheTime })` from `@elurjs/core` and `@elurjs/core/async`.
+- **Root barrel export parity** — exported `liveList`, `svg`, `constSignal`, `ReactiveCycleError`, and `ComponentController` from `@elurjs/core` (and `liveList`/`svg` from `@elurjs/core/template`).
+
+### Performance & Packaging
+
+- **Reactive graph & bindings** — amortized O(1) dependency `link()` cursor, intrusive doubly-linked `Owner` lists, and slim `OwnedNode` contract for `SignalBinding`/`DerivedBinding`.
+- **DOM & hydration hot paths** — O(k) sibling-walk node capture in `ComponentInstance.mount()`, quote-aware `detectContext()`, single-root marker elimination for `html\`\``, and O(N) range traversal in hydration (`TreeWalker` bounded walk without per-node `Range` allocations), plus migration of template/hydration bindings to the B.8 render queue (`_renderEffect`).
+- **Clean `dist/lib` stubs & expanded artifact smoke** — `vite.lib.config.ts` now emits lightweight relative re-export stubs instead of duplicating full minified entries; `scripts/artifact-smoke.mjs` verifies all 14 public subpaths (ESM + CJS), all module stubs, XSS guards, and real `happy-dom` hydration; `vite.config.ts` uses `pool: "vmThreads"` to avoid recreating `happy-dom` per test file.
+
 ## v4.0.5
 
 ### Added

@@ -1,7 +1,7 @@
-export type { ElurTemplate, ElurMountHandle, ElurRef, KeyedList, KEntry, PortalOutlet, ErrorFallback, TransitionContent, TemplateBindingContext, TemplateDescriptor, ElurRenderProtocol, ServerRenderProtocolContext, DomProtocolContext, HydrationProtocolContext } from "./types.js";
+export type { ElurTemplate, ElurMountHandle, ElurRef, KeyedList, KEntry, PortalOutlet, ErrorFallback, TransitionContent, RenderableContent, TemplateBindingContext, TemplateDescriptor, ElurRenderProtocol, ServerRenderProtocolContext, DomProtocolContext, HydrationProtocolContext } from "./types.js";
 export { ref, isElurTemplate, isKeyedList, COMMENT, ELUR_TEMPLATE_DESCRIPTOR, ELUR_RENDER_PROTOCOL, templateFeatures } from "./types.js";
 
-export { html, buildHTML } from "./html.js";
+export { html, svg, buildHTML } from "./html.js";
 
 export { raw } from "./raw.js";
 
@@ -22,8 +22,9 @@ export {
     createKeyedMount as _createKeyedMount,
     reconcileKeyedList as _reconcileKeyedList,
     repeatLive,
+    liveList,
 } from "./keyed-diff.js";
-export type { LiveKeyedList } from "./keyed-diff.js";
+export type { LiveKeyedList, DeltaList } from "./keyed-diff.js";
 export { _postMountScope, _postMountScopeSub, _deferOnMount } from "./mount-helpers.js";
 
 export { transition } from "./transitions.js";

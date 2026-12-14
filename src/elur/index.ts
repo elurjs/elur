@@ -1,11 +1,11 @@
-export { Signal, signal, effect, computed, batch, watch, untrack, nextTick, createRoot, getOwner, runWithOwner, onCleanup } from "./reactivity.js";
+export { Signal, signal, constSignal, effect, computed, batch, watch, untrack, nextTick, createRoot, getOwner, runWithOwner, onCleanup, ReactiveCycleError } from "./reactivity.js";
 export type { WatchOptions, OwnerLike } from "./reactivity.js";
-export { html, repeat, repeatLive, raw, ref, showWhen, portal, createPortalOutlet, portalOutlet, provideOutlet, injectOutlet, createErrorBoundary, transition, ELUR_TEMPLATE_DESCRIPTOR, ELUR_RENDER_PROTOCOL, templateFeatures } from "./template/index.js";
-export type { ElurTemplate, ElurMountHandle, KeyedList, LiveKeyedList, ElurRef, PortalOutlet, ErrorFallback, TransitionOptions, TransitionContent, TemplateBindingContext, TemplateDescriptor, ElurRenderProtocol, ServerRenderProtocolContext, DomProtocolContext, HydrationProtocolContext } from "./template/index.js";
+export { html, svg, repeat, repeatLive, liveList, raw, ref, showWhen, portal, createPortalOutlet, portalOutlet, provideOutlet, injectOutlet, createErrorBoundary, transition, ELUR_TEMPLATE_DESCRIPTOR, ELUR_RENDER_PROTOCOL, templateFeatures } from "./template/index.js";
+export type { ElurTemplate, ElurMountHandle, KeyedList, LiveKeyedList, DeltaList, ElurRef, PortalOutlet, ErrorFallback, TransitionOptions, TransitionContent, RenderableContent, TemplateBindingContext, TemplateDescriptor, ElurRenderProtocol, ServerRenderProtocolContext, DomProtocolContext, HydrationProtocolContext } from "./template/index.js";
 export { mount } from "./component.js";
 export type { MountOptions } from "./component.js";
 export { ElurComponent } from "./lifecycle.js";
-export type { ElurChildren } from "./lifecycle.js";
+export type { ElurChildren, ComponentController } from "./lifecycle.js";
 export { defineComponent, slot, mountComponent, isElurSlot, isComponentInvocation } from "./component-kernel.js";
 export type { ComponentDefinition, ComponentInvocation, ComponentInstance, SetupCtx, Slot, Renderable, ComponentState, ErrorPhase, ComponentErrorInfo, ErrorResolution } from "./component-kernel.js";
 export { createStore } from "./store.js";
@@ -17,7 +17,9 @@ export type {
     NamedRouteLocation,
     RouteLocation,
     RouteRecord,
+    RouteView,
     RouterOptions,
+    LinkOptions,
     NavigationGuard,
     NavigationGuardResult,
     AfterEachHook,
@@ -30,8 +32,8 @@ export type {
     NavigationAction,
     NavigateOptions,
 } from "./router.js";
-export { suspend, lazy } from "./async.js";
-export type { SuspenseOptions } from "./async.js";
+export { suspend, lazy, invalidateSuspenseCache, configureSuspenseCache } from "./async.js";
+export type { SuspenseOptions, SuspenseView, LazyOptions, LazyComponentExport } from "./async.js";
 export { provide, inject, createInjectionKey } from "./context.js";
 export type { InjectionKey } from "./context.js";
 export {

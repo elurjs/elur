@@ -1,6 +1,6 @@
-import { _captureContextSnapshot, _popComponentContext, _pushComponentContext } from "../context.js";
+import { _captureContextSnapshot } from "../context.js";
 import { isElurComponent, type ElurComponent } from "../lifecycle.js";
-import { effect, createRoot, Signal, _bindSignal, runWithOwner } from "../reactivity.js";
+import { _renderEffect, createRoot, Signal, _bindSignal, runWithOwner } from "../reactivity.js";
 import { isDerivedBinding } from "../template/types.js";
 import {
     ComponentInstance,
@@ -9,7 +9,7 @@ import {
     type ComponentInvocation,
 } from "../component-kernel.js";
 import { sanitizeUrl } from "../template/sanitize.js";
-import { activateDelegatedEvent, applyElementProps, isDelegableEvent } from "../template/bindings.js";
+import { activateDelegatedEvent, applyElementProps, applyEventModifiers, isDelegableEvent } from "../template/bindings.js";
 import {
     isKeyedList,
     isElurTemplate,
@@ -68,9 +68,9 @@ export function hydrate(
     options: HydrateOptions = {},
 ): ElurMountHandle {
     try {
-        // A.18 — componentes funcionales: setup una vez + adoptar DOM SSR;
-        // mismatch → el kernel remonta reusando el renderable.
-        if (isComponentInvocation(value)) {
+        // A.18 — componentes (funcionales o clase): setup/onInit una vez +
+        // adoptar DOM SSR bajo ComponentInstance (owner, controllers, context).
+        if (isComponentInvocation(value) || isElurComponent(value)) {
             const inst = new ComponentInstance(value);
             inst._hydrate({
                 parent: container,
@@ -90,7 +90,6 @@ export function hydrate(
             });
             return { unmount: () => inst.unmount() };
         }
-        if (isElurComponent(value)) return hydrateComponent(value, container, options);
         const descriptor = value[ELUR_TEMPLATE_DESCRIPTOR];
         if (!descriptor) throwMismatch(options, -1, "descriptor", "Template has no hydration descriptor");
         const cleanup = hydrateDescriptor(descriptor!, container, options);
@@ -110,37 +109,6 @@ export function hydrate(
             : value._render(container, null);
         return { unmount: cleanup };
     }
-}
-
-function hydrateComponent(
-    component: ElurComponent,
-    container: Element,
-    options: HydrateOptions,
-): ElurMountHandle {
-    _pushComponentContext();
-    let cleanup = () => { };
-    try {
-        try {
-            component.onInit?.();
-        } catch (error) {
-            if (component.onError) component.onError(error);
-            else throw error;
-        }
-        const template = component.render();
-        const descriptor = template[ELUR_TEMPLATE_DESCRIPTOR];
-        if (!descriptor) throwMismatch(options, -1, "descriptor", "Component template has no hydration descriptor");
-        cleanup = hydrateDescriptor(descriptor!, container, options);
-    } finally {
-        _popComponentContext();
-    }
-    const mountCleanup = component.onMount?.();
-    return {
-        unmount() {
-            component.onUnmount?.();
-            if (typeof mountCleanup === "function") mountCleanup();
-            cleanup();
-        },
-    };
 }
 
 function hydrateDescriptor(
@@ -197,10 +165,11 @@ function scanMarkers(root: ParentNode, bounds?: MarkerRange): ScannedMarkers {
     const keyedStack: Array<{ start: Comment; serializedKey: string; parentIndex: number }> = [];
     const arrayStack: Array<{ start: Comment; parentIndex: number }> = [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT);
+    if (bounds) walker.currentNode = bounds.start;
     let current: Node | null;
 
     while ((current = walker.nextNode())) {
-        if (bounds && !isInsideRange(current, bounds)) continue;
+        if (bounds && current === bounds.end) break;
         if (current.nodeType === Node.COMMENT_NODE) {
             const comment = current as Comment;
             const startMatch = /^elur-(\d+)$/.exec(comment.data);
@@ -290,13 +259,6 @@ export function _hydrateNodeRange(
     return activateNode(range, value, options ?? {}, keyedItems, arrayItems);
 }
 
-function isInsideRange(node: Node, range: MarkerRange): boolean {
-    const domRange = document.createRange();
-    domRange.setStartAfter(range.start);
-    domRange.setEndBefore(range.end);
-    return domRange.intersectsNode(node);
-}
-
 function activateEvent(
     element: Element,
     eventName: string,
@@ -321,15 +283,20 @@ function activateEvent(
     }
 
     // Non-delegable events or disconnected elements: use addEventListener directly.
+    const hasOnce = modifiers.includes("once");
+    const hasFilterMod = modifiers.some(
+        (m) => m !== "once" && m !== "capture" && m !== "passive" && m !== "prevent" && m !== "stop",
+    );
     const options: AddEventListenerOptions = {
-        once: modifiers.includes("once"),
+        once: hasOnce && !hasFilterMod,
         capture: modifiers.includes("capture"),
         passive: modifiers.includes("passive"),
     };
     const listener = (event: Event) => {
-        if (modifiers.includes("prevent")) event.preventDefault();
-        if (modifiers.includes("stop")) event.stopPropagation();
-        if (modifiers.includes("self") && event.target !== event.currentTarget) return;
+        if (modifiers.length > 0 && !applyEventModifiers(event, modifiers, element)) return;
+        if (hasOnce && hasFilterMod) {
+            element.removeEventListener(eventName, listener, options);
+        }
         rawHandler(event);
     };
     element.addEventListener(eventName, listener, options);
@@ -346,6 +313,18 @@ function activateAttribute(
         const reference = value as ElurRef<Element>;
         reference.el = element;
         return () => { reference.el = null; };
+    }
+    if (name.startsWith(".")) {
+        const propName = name.slice(1);
+        if (isDerivedBinding(value)) value = value.get;
+        if (value instanceof Signal) {
+            return _bindSignal(value, (v) => { (element as any)[propName] = v; });
+        }
+        if (typeof value === "function") {
+            return _renderEffect(() => { (element as any)[propName] = (value as () => unknown)(); });
+        }
+        (element as any)[propName] = value;
+        return () => { };
     }
 
     // `props=` — SSR serializa las entradas no-función pero los listeners
@@ -399,7 +378,7 @@ function activateAttribute(
         return _bindSignal(value, update);
     }
     if (typeof value === "function") {
-        return effect(() => update((value as () => unknown)()));
+        return _renderEffect(() => update((value as () => unknown)()));
     }
     update(value);
     return () => { };
@@ -442,7 +421,7 @@ function activateNode(
         console.warn(`[elur] repeat(): duplicate key "${key}". Keys must be unique; the previous entry leaks (orphaned nodes + live effects).`);
     };
 
-    const dispose = effect(() => {
+    const dispose = _renderEffect(() => {
         const resolved = (value as () => unknown)();
 
         if (isKeyedList(resolved)) {
@@ -583,29 +562,14 @@ function hydrateNodeValue(
         return hydrateDescriptor(descriptor!, range.start.parentNode as ParentNode, options, range);
     }
     if (isElurComponent(value)) {
-        _pushComponentContext();
-        let result: (() => void) | undefined;
-        try {
-            try {
-                value.onInit?.();
-            } catch (error) {
-                if (value.onError) value.onError(error);
-                else throw error;
-            }
-            const template = value.render();
-            const descriptor = template[ELUR_TEMPLATE_DESCRIPTOR];
-            if (!descriptor) throwMismatch(options, -1, "descriptor", "Nested component has no hydration descriptor");
-            const cleanup = hydrateDescriptor(descriptor!, range.start.parentNode as ParentNode, options, range);
-            const mountCleanup = value.onMount?.();
-            result = () => {
-                value.onUnmount?.();
-                if (typeof mountCleanup === "function") mountCleanup();
-                cleanup();
-            };
-        } finally {
-            _popComponentContext();
-        }
-        return result;
+        const inst = new ComponentInstance(value);
+        inst._hydrate({
+            parent: range.start.parentNode!,
+            bounds: range,
+            mismatch: options.mismatch,
+            render: (nested) => hydrateNodeValue(range, nested, options),
+        });
+        return () => inst.unmount();
     }
     if (value != null && typeof value === "object") {
         const protocol = (value as Record<PropertyKey, unknown>)[ELUR_RENDER_PROTOCOL] as
@@ -723,7 +687,7 @@ function mountNodeValue(range: MarkerRange, value: unknown): (() => void) | unde
         return cleanups.length ? () => { for (let i = cleanups.length - 1; i >= 0; i--) cleanups[i](); } : undefined;
     }
     if (isElurTemplate(value)) return value._render(range.end.parentNode!, range.end);
-    if (isElurComponent(value)) return value.render()._render(range.end.parentNode!, range.end);
+    if (isElurComponent(value)) return _mountComponent(value, range.end.parentNode!, range.end);
     // ComponentInvocation y otros protocolos DOM (listas keyed, etc.): sin
     // este check el objeto cae a String(value) → texto "[object Object]".
     if (value != null && typeof value === "object") {

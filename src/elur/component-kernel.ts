@@ -40,6 +40,8 @@ import {
   type DomProtocolContext,
 } from "./template/types.js";
 import {
+  _hasPrimaryContextResolver,
+  _pushContextFrame,
   _pushComponentContext,
   _popComponentContext,
   _withComponentContext,
@@ -185,13 +187,39 @@ export class ComponentInstance implements Disposable {
   readonly kind: "class" | "function";
   state: ComponentState = "created";
   /** Owner reactivo de la instancia — todo lo creado dentro muere con él. */
-  readonly owner = new Owner();
+  owner = new Owner();
   /** Instancia padre (owner activo cuando se creó esta instancia). */
   parent: ComponentInstance | null = null;
   hooks: ComponentHooks = {};
   renderable: RenderableValue | null = null;
   /** A.12: frame de provide/inject propio de la instancia — permanente. */
   readonly context = new Map<unknown, unknown>();
+
+  /** @internal Nombre legible para DevTools (clase o función setup). */
+  get _debugName(): string {
+    if (this.kind === "class" && this._inst) {
+      const explicit = (this._inst as { _debugName?: string })._debugName;
+      if (explicit && explicit.trim()) return explicit;
+      const name = this._inst.constructor?.name;
+      return name && name.trim() ? name : "AnonymousComponent";
+    }
+    const setupName = this._invocation?.definition.setup.name;
+    return setupName && setupName.trim() ? setupName : "FunctionalComponent";
+  }
+
+  /** @internal Snapshot de props vivas para DevTools. */
+  _debugProps(): Record<string, unknown> {
+    if (!this._propSignals) return {};
+    const out: Record<string, unknown> = {};
+    for (const [k, sig] of this._propSignals) out[k] = sig.peek();
+    return out;
+  }
+
+  /** @internal Nombres de slots declarados para DevTools. */
+  _debugSlotNames(): string[] {
+    const slots = this._invocation?.slots;
+    return slots ? Object.keys(slots) : [];
+  }
 
   private _inst: ElurComponent | null = null;
   private _invocation: ComponentInvocation<any> | null = null;
@@ -261,6 +289,16 @@ export class ComponentInstance implements Disposable {
     // de declaración — así la cadena de owners reproduce el árbol de
     // componentes y provide/inject resuelven por instancias.
     this.owner.parent = opts?.declOwner !== undefined ? opts.declOwner : getOwner();
+    if (opts?.ctxSnapshot && opts?.declOwner === undefined) {
+      let hasAncestorCtx = false;
+      for (let o: OwnerLike | null = this.owner.parent; o; o = o.parent) {
+        if (ownerToContext.has(o) || ownerToSnapshot.has(o)) {
+          hasAncestorCtx = true;
+          break;
+        }
+      }
+      if (!hasAncestorCtx) ownerToSnapshot.set(this.owner, opts.ctxSnapshot);
+    }
     if (opts?.provides) {
       for (const [k, v] of opts.provides) this.context.set(k, v);
     }
@@ -274,11 +312,9 @@ export class ComponentInstance implements Disposable {
     const dbg = this as unknown as ElurComponent;
     if (isFunctional) _debugComponentMountStart(dbg);
 
-    // A.3.8: índice donde empieza el DOM de la instancia — para capturar el
-    // rango de nodos tras _render y poder detach/attach después.
-    const startIndex = before
-      ? Array.prototype.indexOf.call(parent.childNodes, before)
-      : parent.childNodes.length;
+    // A.3.8: sibling anterior al rango de la instancia — captura O(k) sin
+    // escanear todos los hijos del padre (antes: indexOf(childNodes) O(M²)).
+    const prevSibling = before ? before.previousSibling : parent.lastChild;
 
     try {
       // --- initializing + rendering + pending-mount, TODO bajo el mismo
@@ -301,15 +337,14 @@ export class ComponentInstance implements Disposable {
           this._phase = "mount";
           this.state = "pending-mount";
           this._renderCleanup = this.renderable!._render(parent, before);
-          // A.3.8: capturar los nodos insertados entre startIndex y `before`.
-          const endIndex = before
-            ? Array.prototype.indexOf.call(parent.childNodes, before)
-            : parent.childNodes.length;
-          this._domNodes = Array.prototype.slice.call(
-            parent.childNodes,
-            startIndex,
-            endIndex,
-          ) as Node[];
+          // A.3.8: capturar los nodos insertados entre prevSibling y `before` en O(k).
+          const nodes: Node[] = [];
+          let cur = prevSibling ? prevSibling.nextSibling : parent.firstChild;
+          while (cur && cur !== before) {
+            nodes.push(cur);
+            cur = cur.nextSibling;
+          }
+          this._domNodes = nodes;
         }),
       );
 
@@ -605,21 +640,28 @@ export class ComponentInstance implements Disposable {
     }
   }
 
-  /** Corre `body` dentro del frame de contexto (snapshot o frame nuevo). */
+  /** Corre `body` dentro del frame de contexto (ALS en SSR o ownerToContext en cliente). */
   private _withScope(
     ctxSnapshot: Map<unknown, unknown>[] | undefined,
     body: () => void,
   ): void {
-    if (ctxSnapshot) {
-      _withComponentContext(ctxSnapshot, body);
-    } else {
-      _pushComponentContext();
-      try {
-        body();
-      } finally {
-        _popComponentContext();
+    // En cliente `ownerToContext` + `ownerToSnapshot` ya resuelven el contexto
+    // por cadena de owners sin mutar stacks desechables. Sólo tocamos el stack
+    // cuando hay resolver primario (ALS en SSR).
+    if (_hasPrimaryContextResolver()) {
+      if (ctxSnapshot) {
+        _withComponentContext(ctxSnapshot, body);
+      } else {
+        _pushContextFrame(this.context);
+        try {
+          body();
+        } finally {
+          _popComponentContext();
+        }
       }
+      return;
     }
+    body();
   }
 
   /**
@@ -638,16 +680,48 @@ export class ComponentInstance implements Disposable {
     if (this.state !== "created") {
       throw new Error(`[elur] _hydrate(): estado inválido "${this.state}".`);
     }
-    ownerToInstance.set(this.owner, this);
-    ownerToContext.set(this.owner, this.context);
+    const parentOwner = getOwner();
+    const bindOwner = (o: Owner): void => {
+      o.parent = parentOwner;
+      o.onOwnerError = (err) =>
+        reportError(this, { phase: "effect", component: this, cause: err })
+          .handled;
+      ownerToInstance.set(o, this);
+      ownerToContext.set(o, this.context);
+    };
+    bindOwner(this.owner);
     this._resolveParent();
-    this.owner.parent = getOwner();
     try {
       this.state = "initializing";
       let hydrateCleanup: unknown;
       runWithOwner(this.owner, () =>
         this._withScope(undefined, () => {
-          this._initBody();
+          if (this.kind === "class") {
+            const inst = this._inst!;
+            this._phase = "init";
+            try {
+              inst.onInit?.();
+            } catch (error) {
+              if (inst.onError) inst.onError(error);
+              else throw error;
+            }
+            this._phase = "render";
+            this.state = "rendering";
+            this.renderable = asRenderable(inst.render());
+            if (!this.renderable) {
+              throw new Error(
+                `[elur] El componente #${this.id} no produjo un template renderizable.`,
+              );
+            }
+          } else {
+            this._initBody();
+          }
+          if (this._inst?._controllers) {
+            for (const c of this._inst._controllers) this.addController(c);
+          }
+          if (this._controllers) {
+            for (const c of this._controllers) c.hostInit?.();
+          }
           this.state = "pending-mount";
           hydrateCleanup = ctx.render(this.renderable);
         }),
@@ -657,13 +731,29 @@ export class ComponentInstance implements Disposable {
       this.state = "mounted";
       this._runOnMount();
     } catch (error) {
-      if (ctx.mismatch === "throw") throw error;
+      if (ctx.mismatch === "throw") {
+        this.owner.dispose();
+        throw error;
+      }
       if (ctx.mismatch !== "remount") {
         console.warn("[elur] Hydration mismatch en componente; remounting:", error);
       }
-      // Mismatch SSR → rollback de la activación y remount por el kernel,
+      // Mismatch SSR → rollback de la activación, limpiar el DOM SSR roto y
+      // remount bajo un Owner NUEVO (el viejo ya está _disposed = true)
       // reutilizando this.renderable (onInit/setup ya corrieron — A.18).
       this.owner.dispose();
+      this.owner = new Owner();
+      bindOwner(this.owner);
+      if (ctx.bounds) {
+        let cur = ctx.bounds.start.nextSibling;
+        while (cur && cur !== ctx.bounds.end) {
+          const next = cur.nextSibling;
+          cur.parentNode?.removeChild(cur);
+          cur = next;
+        }
+      } else if ("replaceChildren" in ctx.parent) {
+        (ctx.parent as Element).replaceChildren();
+      }
       const retry = this.renderable;
       this.state = "initializing";
       runWithOwner(this.owner, () =>
@@ -695,16 +785,19 @@ export class ComponentInstance implements Disposable {
     ownerToContext.set(this.owner, this.context);
     this._resolveParent();
     this.owner.parent = getOwner();
-    runWithOwner(this.owner, () =>
-      this._withScope(undefined, () => {
+    const pushedFrame = _hasPrimaryContextResolver();
+    if (pushedFrame) _pushContextFrame(this.context);
+    try {
+      runWithOwner(this.owner, () => {
         this._initBody();
         if (this.kind === "class") this._inst!.onServerRender?.();
         else this.hooks.onServerRender?.();
-      }),
-    );
-    try {
+      });
+      // El frame `this.context` permanece en el stack ALS durante todo el
+      // render de hijos para que `inject()` resuelva valores provistos en setup().
       return await sctx.render(this.renderable, { markers: sctx.markers });
     } finally {
+      if (pushedFrame) _popComponentContext();
       // Disposal server-side: cleanups + hijos reactivos, sin lifecycle DOM.
       this.owner.dispose();
       this.state = "disposed";
@@ -892,6 +985,8 @@ export function _registerContextOwner(
 // Si no hay instancia en la cadena → undefined → el resolver cae al stack
 // global (misma semántica: provide fuera de componente lanza error).
 
+const ownerToSnapshot = new WeakMap<OwnerLike, Map<unknown, unknown>[]>();
+
 // Resolver secundario: el primario (server/index, ALS) gana durante SSR;
 // éste se consulta cuando aquél devuelve undefined (lado cliente).
 _pushContextScopeResolver(() => {
@@ -900,6 +995,11 @@ _pushContextScopeResolver(() => {
   while (o) {
     const ctx = ownerToContext.get(o);
     if (ctx) frames.push(ctx);
+    const snap = ownerToSnapshot.get(o);
+    if (snap) {
+      for (let i = snap.length - 1; i >= 0; i--) frames.push(snap[i]);
+      break;
+    }
     o = o.parent;
   }
   if (frames.length === 0) return undefined;

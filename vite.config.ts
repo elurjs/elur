@@ -10,6 +10,7 @@ export default defineConfig({
     appType: "spa",
     test: {
         environment: "happy-dom",
+        pool: "vmThreads",
         exclude: ["e2e/**", "node_modules/**", "dist/**"],
     },
 });

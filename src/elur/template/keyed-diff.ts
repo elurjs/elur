@@ -503,7 +503,8 @@ export function liveList<T, K extends string | number>(opts: {
         },
 
         insert(index: number, item: T): void {
-            if (!parent || !zoneEnd || !mountFn) {
+            const p = zoneEnd?.parentNode ?? parent;
+            if (!p || !zoneEnd || !mountFn) {
                 throw new Error("[elur] liveList: la lista no está montada (úsala en un binding primero).");
             }
             const key = opts.key(item);
@@ -515,8 +516,8 @@ export function liveList<T, K extends string | number>(opts: {
             const sMarker = document.createTextNode("");
             const eMarker = document.createTextNode("");
             const ref = index < entries.length ? entries[index].start : zoneEnd;
-            parent.insertBefore(sMarker, ref);
-            parent.insertBefore(eMarker, ref);
+            p.insertBefore(sMarker, ref);
+            p.insertBefore(eMarker, ref);
             // Render dentro del root del item (via thunk) — los effects de
             // `opts.render` pertenecen al item y mueren con él.
             let itemSig!: Signal<T>;
@@ -525,29 +526,34 @@ export function liveList<T, K extends string | number>(opts: {
                 itemSig = signal(item);
                 indexSig = signal(index);
                 return opts.render(() => itemSig.value, () => indexSig.value);
-            }, parent, eMarker);
+            }, p, eMarker);
             const entry: DeltaEntry<T> = { key, item, itemSig, indexSig, start: sMarker, end: eMarker, cleanup };
             entries.splice(index, 0, entry);
             byKey.set(key, entry);
-            // Deltas de índice para los desplazados.
-            for (let i = index + 1; i < entries.length; i++) entries[i].indexSig.value = i;
+            // Deltas de índice para los desplazados (batched).
+            batch(() => {
+                for (let i = index + 1; i < entries.length; i++) entries[i].indexSig.value = i;
+            });
         },
 
         remove(key: K): boolean {
             const entry = byKey.get(key);
-            if (!entry || !parent) return false;
+            const p = entry?.start.parentNode ?? zoneEnd?.parentNode ?? parent;
+            if (!entry || !p) return false;
             const i = entries.indexOf(entry);
             entry.cleanup();
             let node: Node | null = entry.start;
             while (node) {
                 const next: ChildNode | null = node === entry.end ? null : node.nextSibling;
-                parent.removeChild(node);
+                node.parentNode?.removeChild(node);
                 if (!next) break;
                 node = next;
             }
             entries.splice(i, 1);
             byKey.delete(key);
-            for (let j = i; j < entries.length; j++) entries[j].indexSig.value = j;
+            batch(() => {
+                for (let j = i; j < entries.length; j++) entries[j].indexSig.value = j;
+            });
             return true;
         },
 
@@ -561,7 +567,8 @@ export function liveList<T, K extends string | number>(opts: {
 
         move(key: K, toIndex: number): void {
             const entry = byKey.get(key);
-            if (!entry || !parent) return;
+            const p = entry?.start.parentNode ?? zoneEnd?.parentNode ?? parent;
+            if (!entry || !p) return;
             const from = entries.indexOf(entry);
             toIndex = Math.max(0, Math.min(toIndex, entries.length - 1));
             if (from === toIndex) return;
@@ -569,14 +576,16 @@ export function liveList<T, K extends string | number>(opts: {
             let node: Node | null = entry.start;
             while (node) {
                 const next: ChildNode | null = node === entry.end ? null : node.nextSibling;
-                moveNode(parent, node, ref);
+                moveNode(p, node, ref);
                 if (!next) break;
                 node = next;
             }
             entries.splice(from, 1);
             entries.splice(toIndex, 0, entry);
             const lo = Math.min(from, toIndex), hi = Math.max(from, toIndex);
-            for (let i = lo; i <= hi; i++) entries[i].indexSig.value = i;
+            batch(() => {
+                for (let i = lo; i <= hi; i++) entries[i].indexSig.value = i;
+            });
         },
 
         clear(): void {

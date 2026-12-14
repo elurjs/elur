@@ -28,6 +28,11 @@ export function queueDomWrite(id: unknown, kind: DomWriteKind, write: () => void
   _schedule();
 }
 
+/** Cancela un write pendiente para `id` (al desmontar o cambiar de rama en el mismo tick). */
+export function cancelDomWrite(id: unknown): void {
+  _domWriteQueue.delete(id);
+}
+
 /**
  * Compat con la API actual: deduplica por identidad del closure
  * (comportamiento idéntico a la impl estable).
