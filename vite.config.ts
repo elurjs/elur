@@ -1,5 +1,7 @@
 import { defineConfig } from "vitest/config";
 
+const nodeMajor = Number(process.versions.node.split(".")[0]);
+
 export default defineConfig({
     // History API SPA fallback:
     // - En desarrollo (`vite`):       Vite lo activa automáticamente.
@@ -10,7 +12,8 @@ export default defineConfig({
     appType: "spa",
     test: {
         environment: "happy-dom",
-        pool: "vmThreads",
+        // `vmThreads` throws ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING on Node 20.x.
+        pool: nodeMajor >= 22 ? "vmThreads" : "threads",
         exclude: ["e2e/**", "node_modules/**", "dist/**"],
     },
 });
