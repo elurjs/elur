@@ -2,17 +2,17 @@
 
 [![npm version](https://img.shields.io/npm/v/@elurjs/core.svg)](https://www.npmjs.com/package/@elurjs/core)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Tests](https://img.shields.io/badge/tests-946%20passing-brightgreen.svg)]()
-[![Coverage](https://img.shields.io/badge/coverage-93.8%25-brightgreen.svg)]()
-[![Bundle size](https://img.shields.io/badge/min%2Bgzip-~21%20KB-orange.svg)]()
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)]()
+![Tests](https://img.shields.io/badge/tests-946%20passing-brightgreen.svg)
+![Coverage](https://img.shields.io/badge/coverage-93.8%25-brightgreen.svg)
+![Bundle size](https://img.shields.io/badge/min%2Bgzip-~21%20KB-orange.svg)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)
 [![Website](https://img.shields.io/badge/website-elur-indigo.svg)](https://elur.dev/)
 
 A lightweight, fully reactive framework for building modern web UIs — no virtual DOM, no required build step. Just signals, tagged templates, and pure TypeScript. Optional compiler + SSR/SSG via `@elurjs/kit`.
 
 **[→ Documentation & Live Demo](https://elur.dev/)**
 
-```
+```text
 ~63 KB minified · ~21 KB gzipped · zero dependencies · TypeScript-first · ES2022
 ```
 
@@ -134,7 +134,7 @@ mount(App(), "#app", { router });
 Everything ships in a single zero-dependency package:
 
 | Category | APIs |
-|---|---|
+| --- | --- |
 | **Reactivity** | `signal`, `constSignal`, `computed`, `effect`, `batch`, `watch`, `untrack`, `nextTick`, `createRoot`, `getOwner`, `runWithOwner`, `onCleanup`, `ReactiveCycleError` |
 | **Templates** | `` html` ` ``, `` svg` ` ``, `.prop=`, `props=`, `repeat`, `repeatLive`, `liveList`, `raw`, `ref`, `portal` (`createPortalOutlet`/`portalOutlet`/`provideOutlet`/`injectOutlet`), `transition`, `showWhen` |
 | **Components** | `defineComponent` + `slot` + `mountComponent` (functional, live props), `ElurComponent` (`ComponentController`), `ElurTemplate` (plain functions), `mount`, children & named slots |
